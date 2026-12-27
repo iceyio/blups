@@ -124,16 +124,17 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// one minute = two checks
     pub fn usual(&self, project: &str) -> Result<Usual> {
         let db = self.db();
-        let checks = db
+        let minutes: u32 = db
             .prepare_cached("SELECT count(ms) FROM minutes WHERE project = ?")?
             .query_row([project], |row| row.get(0))?;
         let ms = db
             .prepare_cached("SELECT ms FROM minutes WHERE project = ? AND ms IS NOT NULL ORDER BY ms LIMIT 1 OFFSET ?")?
-            .query_row(params![project, checks / 2], |row| row.get(0))
+            .query_row(params![project, minutes / 2], |row| row.get(0))
             .optional()?;
-        Ok(Usual { ms, checks })
+        Ok(Usual { ms, checks: minutes * 2 })
     }
 
     /// after a url change
@@ -465,7 +466,7 @@ mod tests {
             store.add_minute("gitea", &minute(NOW + n as Ms, ms)).unwrap();
         }
         store.add_minute("other", &minute(NOW, Some(5))).unwrap();
-        assert_eq!(store.usual("gitea").unwrap(), Usual { ms: Some(100), checks: 3 });
+        assert_eq!(store.usual("gitea").unwrap(), Usual { ms: Some(100), checks: 6 }, "two checks a minute");
     }
 
     #[test]
