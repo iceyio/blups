@@ -2,7 +2,7 @@
 name = "blups"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.91"
 license = "MIT"
 description = "Your VPS as a jar of jellies, one per Docker project."
 repository = "https://github.com/iceyio/blups"
