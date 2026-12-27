@@ -312,10 +312,10 @@ fn ram_marker_is_jump_start() {
     sim.wait(2 * MINUTE);
     let gitea = sim.project("gitea");
     assert_eq!((gitea.problems, gitea.face), (vec![Problem::RamJump], Face::Stuffed));
-    // last normal minute
-    assert_eq!((gitea.marker, gitea.was_mem), (Some(T + MINUTE), Some((T + MINUTE, 550 * MB))));
+    // jumped after the second minute
+    assert_eq!((gitea.marker, gitea.was_mem), (Some(T + 2 * MINUTE), Some((T + 2 * MINUTE, 550 * MB))));
     let saves = sim.saves();
-    assert_eq!((saves.len(), saves[0].kind, saves[0].start), (1, Kind::RamJump, T + MINUTE));
+    assert_eq!((saves.len(), saves[0].kind, saves[0].start), (1, Kind::RamJump, T + 2 * MINUTE));
     assert_eq!(saves[0].before.len(), 10);
     assert_eq!(saves[0].before.last().unwrap().at, T + MINUTE);
 

@@ -773,7 +773,7 @@ impl Project {
             container: None,
             exit_code: None,
             oom: false,
-            before: self.recent.iter().filter(|m| m.at <= start && m.at > start - BEFORE).copied().collect(),
+            before: self.recent.iter().filter(|m| m.at < start && m.at >= start - BEFORE).copied().collect(),
             lines: vec![],
         };
         self.open.push(Open { incident, who: String::new(), last: start, was_mem: None });
@@ -813,12 +813,14 @@ impl Project {
         collect: &mut Vec<Effect>,
         out: &mut Vec<Effect>,
     ) {
-        let Some(start) = ram_jump(self.history.make_contiguous(), minute.mem) else {
+        let Some(calm) = ram_jump(self.history.make_contiguous(), minute.mem) else {
             self.close(|open| open.incident.kind == Kind::RamJump, now, out);
             return;
         };
         if !self.has(Kind::RamJump) {
-            let was_mem = self.history.iter().find(|(at, _)| *at == start).copied();
+            // starts right after the last normal minute
+            let start = calm + MINUTE;
+            let was_mem = self.history.iter().find(|(at, _)| *at == calm).map(|(_, mem)| (start, *mem));
             let open = self.begin(key, Kind::RamJump, start, last_id);
             open.was_mem = was_mem;
             collect.push(open.logs_around());
