@@ -17,6 +17,16 @@ test.describe('slow', () => {
 test.describe('down', () => {
   test.use({ scene: 'down' })
 
+  for (const [width, height] of [[1360, 640], [390, 860]]) {
+    test(`a crash is in view, though it is the last line, ${width} px wide`, async ({ page, server }) => {
+      await page.setViewportSize({ width, height })
+      await setUp(page, server)
+      await expect(page.getByRole('heading', { level: 1 })).toHaveText(/^discord-bot (just )?fell over/, { timeout: 30_000 })
+      await page.getByRole('button', { name: /^discord-bot/ }).first().click()
+      await expect(page.getByText(/^\d\d:\d\d, exited with code \d+/)).toBeInViewport()
+    })
+  }
+
   test('without a pointer', async ({ page, server }) => {
     await setUp(page, server)
     await expect(page.getByRole('heading', { level: 1 })).toHaveText(/^discord-bot (just )?fell over/, { timeout: 30_000 })

@@ -3,6 +3,9 @@ import { Encoder } from 'cbor-x'
 import { vi } from 'vitest'
 import type { ContainerNow, ProjectNow, Snapshot } from './api'
 
+// jsdom can't scroll
+HTMLElement.prototype.scrollIntoView ??= () => {}
+
 export const project = (key: string, mem: number, more: Partial<ProjectNow> = {}): ProjectNow => ({
   key,
   name: key,

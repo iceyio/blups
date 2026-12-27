@@ -47,7 +47,7 @@
         onclick={() => onchoose(project.key)}
         aria-expanded={selected === project.key}
         style:--jelly="var(--color-jelly-{project.color % 5})"
-        class="grid w-full grid-cols-[20px_minmax(0,5.5rem)_4rem_minmax(0,1fr)_4rem] items-center gap-x-2 rounded-xl px-1 py-1.75 text-left hover:bg-inside/50 aria-expanded:bg-inside wide:grid-cols-[20px_minmax(0,7rem)_4.6rem_minmax(0,1fr)_4.9rem] wide:gap-x-2.5 wide:px-2.5"
+        class="grid w-full grid-cols-[20px_minmax(0,7rem)_4rem_minmax(0,1fr)_4rem] items-center gap-x-2 rounded-xl px-1 py-1.75 text-left hover:bg-inside/50 aria-expanded:bg-inside wide:grid-cols-[20px_minmax(0,10rem)_4.6rem_minmax(0,1fr)_4.9rem] wide:gap-x-2.5 wide:px-2.5"
       >
         <i
           class={[

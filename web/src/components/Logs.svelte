@@ -91,6 +91,8 @@
     const mark = list?.querySelector<HTMLElement>('[data-marker]')
     if (!mark) return toEnd()
     list.scrollTop = Math.max(0, mark.offsetTop - list.clientHeight / 3)
+    // the panel can be shorter than the list
+    mark.scrollIntoView({ block: 'nearest' })
     atEnd = isAtEnd()
   }
 
@@ -220,7 +222,7 @@
   >
     {#each rows as row (row.id)}
       {#if row.id === 'marker'}
-        <div data-marker class="my-1 w-max bg-mark px-2 font-bold whitespace-pre text-mark-ink">{marker?.text}</div>
+        <div data-marker class="my-1 w-max scroll-my-16 bg-mark px-2 font-bold whitespace-pre text-mark-ink">{marker?.text}</div>
       {:else if 'text' in row}
         <div class={['w-max whitespace-pre', row.err && 'font-bold text-bad']}>{seconds(row.at)}  {#if containers.length > 1}{short(row.container, of).padEnd(7)} {/if}<span data-text>{row.text}</span>{#if row.cut}<span class="text-soft"> (cut)</span>{/if}</div>
       {/if}
