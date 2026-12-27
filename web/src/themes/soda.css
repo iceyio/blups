@@ -1,0 +1,25 @@
+/* colors and font. a new theme is another file with the same names */
+@import '@fontsource-variable/fredoka/wght.css';
+
+/* `static` because the canvas reads these and tailwind can't see that */
+@theme static {
+  --color-*: initial;
+  --color-page: #f7bfcd;
+  --color-ink: #47142b;
+  --color-soft: #7a3f57;
+  --color-inside: #fff4f1;
+  --color-rim: #47142b;
+  --color-lid: #e4472f;
+  --color-on-jelly: #2f0f1d;
+  --color-bad: #b3170f;
+  --color-mark: #ffe06b;
+  --color-mark-ink: #47142b;
+  --color-sand: #e9c9b8;
+  --color-shine: #ffffff;
+  --color-jelly-0: #b4da48;
+  --color-jelly-1: #ffa347;
+  --color-jelly-2: #55c7d0;
+  --color-jelly-3: #ad95ec;
+  --color-jelly-4: #f77f9f;
+  --font-sans: 'Fredoka Variable', ui-rounded, system-ui, sans-serif;
+}

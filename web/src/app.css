@@ -1,0 +1,15 @@
+@import 'tailwindcss';
+@import './themes/soda.css';
+
+@layer base {
+  body {
+    @apply bg-page font-sans leading-snug text-ink;
+  }
+  button {
+    cursor: pointer;
+  }
+  :focus-visible {
+    outline: 3px solid var(--color-ink);
+    outline-offset: 2px;
+  }
+}
