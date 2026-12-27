@@ -57,7 +57,8 @@
         ></i>
         <b class="truncate text-lg font-semibold" title={project.name}>{project.name}</b>
         <span>{ram(project, snapshot.memKnown)}</span>
-        <svg viewBox="0 0 {WIDTH} {HEIGHT}" preserveAspectRatio="none" aria-hidden="true" class="h-6.5 w-full">
+        <!-- the shapes get replaced, a click that starts on one would get lost -->
+        <svg viewBox="0 0 {WIDTH} {HEIGHT}" preserveAspectRatio="none" aria-hidden="true" class="pointer-events-none h-6.5 w-full">
           {#each shapes.get(project.key)!.all as points (points)}<polygon {points} class="fill-(--jelly)" />{/each}
           {#each shapes.get(project.key)!.slow as points (points)}<polygon {points} class="fill-bad" />{/each}
         </svg>

@@ -72,7 +72,10 @@ class Live {
       socket.addEventListener('message', ({ data }) => {
         if (!current()) return
         this.snapshot = decode<Snapshot>(data)
+        const late = this.snapshot.projects.some(({ key }) => !this.history[key])
         this.#remember(this.snapshot)
+        // a project that was hidden or down may have history
+        if (late) api.history().then((history) => current() && (this.history = { ...this.history, ...history }), () => {})
       })
       socket.addEventListener('close', () => {
         if (current()) lost()

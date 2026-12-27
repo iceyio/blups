@@ -80,6 +80,7 @@
     if (!lines.length && !unreadable.length) onempty?.()
     follow()
     await tick()
+    if (closed) return
     if (!atEndWanted) toMarker()
     else toEnd()
   }
@@ -138,6 +139,7 @@
       }
       lines = all.slice(0, MOST)
       await tick()
+      if (closed) return
       list.scrollTop += list.scrollHeight - height
     } catch {
       // retries on the next scroll
@@ -160,7 +162,7 @@
     if (saved) {
       lines = numbered(saved)
       busy = false
-      tick().then(toMarker)
+      tick().then(() => closed || toMarker())
     } else {
       load()
     }

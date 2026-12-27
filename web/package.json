@@ -6,10 +6,13 @@
     "dev": "vite",
     "build": "vite build",
     "test": "vitest",
+    "e2e": "cargo build --bin blups --example fake-docker && vite build && playwright test",
     "check": "svelte-check --tsconfig ./tsconfig.app.json --fail-on-warnings && tsc -p tsconfig.node.json"
   },
   "devDependencies": {
+    "@axe-core/playwright": "^4.14.1",
     "@fontsource-variable/fredoka": "^6.0.0",
+    "@playwright/test": "^1.66.1",
     "@sveltejs/vite-plugin-svelte": "^7.4.0",
     "@tailwindcss/vite": "^4.3.5",
     "@testing-library/svelte": "^5.4.2",

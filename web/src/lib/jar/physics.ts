@@ -80,6 +80,7 @@ export class JarSim {
   #bodies: Moving[] = []
   #steps = 0
   #calm = 0
+  #filled = { width: 0, height: 0 }
   #dragged: { key: string; x: number; y: number } | null = null
 
   constructor(
@@ -118,10 +119,14 @@ export class JarSim {
     if (jellies.length < old.size || this.#bodies.some((body) => !old.has(body.key))) this.#wake()
   }
 
+  // call `set` after this, big changes empty the jar
   resize(width: number, height: number, floor: number) {
     if (width === this.width && height === this.height) {
       if (Math.abs(floor - this.floor) < 4) return
     } else {
+      // squeezed too far, they'd overlap, so start over
+      const { width: w, height: h } = this.#filled
+      if ([width / w, height / h].some((change) => change < 0.85 || change > 1.18)) this.#bodies = []
       const [sx, sy] = [width / this.width, height / this.height]
       for (const { points } of this.#bodies) {
         for (const p of points) [p.x, p.y, p.px, p.py] = [p.x * sx, p.y * sy, p.px * sx, p.py * sy]
@@ -208,6 +213,7 @@ export class JarSim {
 
   // rows from the floor up, scaled down until they fit
   #stack() {
+    this.#filled = { width: this.width, height: this.height }
     const radius = (body: Moving) => Math.sqrt(body.area / Math.PI)
     for (let scale = 0.95; scale > 0.05; scale *= 0.9) {
       const spots: [Moving, number, number, number][] = []

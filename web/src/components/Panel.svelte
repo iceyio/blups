@@ -114,7 +114,7 @@
           <span class="max-w-40 truncate" title={container.name}>{short(container.name, of)}</span>
           {#if container.state === 'running'}
             <span
-              class="h-2.75 min-w-0.75 rounded-[3px]"
+              class={['h-2.75 rounded-[3px]', memKnown && 'min-w-0.75']}
               style:width="{(container.mem / most) * 100}%"
               style:background="var(--color-jelly-{project.color % 5})"
             ></span>

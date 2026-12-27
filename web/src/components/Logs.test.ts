@@ -184,3 +184,15 @@ test('a lost stream goes on after the last line, and closing ends it', async () 
   cleanup()
   expect(FakeSocket.all[1].closed).toBe(true)
 })
+
+// vitest fails on leftover errors
+test('closing it at any moment of loading is no error', async () => {
+  serve({ 'GET /api/projects/gitea/logs': { lines: [line(1, 'a')], unreadable: [] } })
+  for (let moment = 0; moment < 40; moment++) {
+    render(Logs, { of: 'gitea', marker: null })
+    for (let n = 0; n < moment; n++) await Promise.resolve()
+    cleanup()
+  }
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  expect(document.querySelector('[role=log]')).toBeNull()
+})

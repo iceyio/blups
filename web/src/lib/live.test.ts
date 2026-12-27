@@ -102,6 +102,25 @@ test('history grows with the page open', async () => {
   expect(live.history.gitea.map(({ mem }) => mem), 'three hours are enough').toEqual([7, 9])
 })
 
+test('a project that comes later brings its history', async () => {
+  const minute = (at: number) => ({ at, mem: 5, cpu: 1, ms: 9, slow: false })
+  const routes: Record<string, unknown> = { 'GET /api/history': { gitea: [minute(1000)] } }
+  const asked = serve(routes)
+  stop = live.start(() => {})
+  await later(0)
+  const [gitea, back] = [project('gitea', 6), project('back', 1)]
+  FakeSocket.all[0].say(snapshot([gitea], { at: 30_000 }))
+  expect(asked.length).toBe(1)
+  routes['GET /api/history'] = { gitea: [minute(1000)], back: [minute(500)] }
+  FakeSocket.all[0].say(snapshot([gitea, back], { at: 32_000 }))
+  FakeSocket.all[0].say(snapshot([gitea, back], { at: 34_000 }))
+  await later(0)
+  expect(live.history.back).toEqual([minute(500)])
+  FakeSocket.all[0].say(snapshot([gitea, back], { at: 36_000 }))
+  await later(0)
+  expect(asked.length, 'asked once, not at every snapshot').toBe(2)
+})
+
 test('a lost session stops the retries', async () => {
   serve({ 'GET /api/history': refuse(401, 'log in first.') })
   const out = vi.fn()

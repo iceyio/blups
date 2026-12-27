@@ -38,6 +38,14 @@ function expectAreas(sim: JarSim) {
   }
 }
 
+// visible part of the jellies
+function seenPart(sim: JarSim) {
+  const covered = sim.bodies.reduce((sum, body) => sum + shape(body.points).area, 0)
+  let seen = 0
+  for (let x = 0; x < sim.width; x += 4) for (let y = 0; y < sim.height; y += 4) if (sim.at(x, y)) seen += 16
+  return seen / covered
+}
+
 test.each([
   ['the five of the mockup', five()],
   ['forty', forty()],
@@ -58,10 +66,7 @@ test('jellies do not overlap', () => {
     expect(sim.at(middle.x, middle.y)).toBe(body.key)
   }
   // side by side, not overlapping
-  const covered = sim.bodies.reduce((sum, body) => sum + shape(body.points).area, 0)
-  let seen = 0
-  for (let x = 0; x < W; x += 4) for (let y = 0; y < H; y += 4) if (sim.at(x, y)) seen += 16
-  expect(seen / covered).toBeGreaterThan(0.96)
+  expect(seenPart(sim)).toBeGreaterThan(0.96)
   expect(sim.at(W / 2, 5)).toBeNull()
 })
 
@@ -139,4 +144,16 @@ test('settle does it all at once', () => {
   }
   expect(sim.step()).toBe(false)
   expectAreas(sim)
+})
+
+test('a much smaller jar does not push them into each other', () => {
+  const sim = filled(forty())
+  run(sim)
+  const [width, height, floor] = [288, 420, 385]
+  const smaller = forty().slice(16).map((one) => ({ ...one, area: Math.max(MIN_AREA, one.area * 0.26) }))
+  sim.resize(width, height, floor)
+  sim.set([...smaller, { key: 'little', area: 9000, slack: 1.05 }])
+  run(sim)
+  expectInside(sim, width, height, floor)
+  expect(seenPart(sim)).toBeGreaterThan(0.95)
 })
