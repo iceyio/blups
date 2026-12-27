@@ -92,6 +92,10 @@ export class JarSim {
     return this.#bodies
   }
 
+  get settled(): boolean {
+    return this.#calm >= CALM_STEPS || this.#steps >= MOST_STEPS
+  }
+
   // keeps existing bodies, drops new ones in from the top
   set(jellies: Jelly[]) {
     const old = new Map(this.#bodies.map((body) => [body.key, body]))
@@ -129,7 +133,7 @@ export class JarSim {
 
   // one frame, false once settled
   step(): boolean {
-    if (this.#calm >= CALM_STEPS || this.#steps >= MOST_STEPS) return false
+    if (this.settled) return false
     // damping goes up over time so a full jar settles too
     const speed = this.#move(Math.max(0.5, 0.965 - Math.max(0, this.#steps - 150) * 0.002))
     this.#pull()

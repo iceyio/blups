@@ -1,6 +1,10 @@
 @import 'tailwindcss';
 @import './themes/soda.css';
 
+@theme {
+  --breakpoint-wide: 860px;
+}
+
 @layer base {
   body {
     @apply bg-page font-sans leading-snug text-ink;

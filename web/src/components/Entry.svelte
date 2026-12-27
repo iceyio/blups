@@ -37,6 +37,8 @@
         <input class="{field} uppercase" bind:value={code} required autocomplete="off" spellcheck="false" />
       </label>
     {/if}
+    <!-- password managers want a username -->
+    <input type="text" autocomplete="username" value="blups" hidden readonly />
     <label class="grid gap-1">
       password
       <input

@@ -70,3 +70,52 @@ export function serve(routes: Record<string, unknown>) {
 }
 
 export const refuse = (status: number, error: string) => Response.json({ error }, { status })
+
+type Text = { text: string; x: number; y: number }
+
+// 586x750 jar that records its text, jsdom has no canvas
+export function stubCanvas({ reducedMotion }: { reducedMotion: boolean }) {
+  let texts: Text[] = []
+  let frames: FrameRequestCallback[] = []
+  const known: Record<string, unknown> = {
+    clearRect: () => (texts = []),
+    fillText: (text: string, x: number, y: number) => texts.push({ text, x, y }),
+    measureText: (text: string) => ({ width: [...text].length * 8 }),
+  }
+  const context = new Proxy(known, { get: (all, name: string) => all[name] ?? (() => {}), set: () => true })
+  vi.stubGlobal('Path2D', class {})
+  vi.stubGlobal('matchMedia', () => ({ matches: reducedMotion }))
+  vi.stubGlobal('ResizeObserver', class {
+    constructor(readonly changed: () => void) {}
+    observe() {
+      this.changed()
+    }
+    disconnect() {}
+  })
+  vi.stubGlobal('requestAnimationFrame', (frame: FrameRequestCallback) => frames.push(frame))
+  vi.stubGlobal('cancelAnimationFrame', () => (frames = []))
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(context as never)
+  vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(586)
+  vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(750)
+  HTMLElement.prototype.setPointerCapture = () => {}
+  return {
+    all: () => texts,
+    texts: () => texts.map(({ text }) => text),
+    find: (text: string) => {
+      const found = texts.find((drawn) => drawn.text === text)
+      if (!found) throw new Error(`no "${text}" in ${JSON.stringify(texts)}`)
+      return found
+    },
+    waiting: () => frames.length,
+    run: () => {
+      let count = 0
+      while (frames.length) {
+        const now = frames
+        frames = []
+        now.forEach((frame) => frame(0))
+        if (++count > 2000) throw new Error('it never stops')
+      }
+      return count
+    },
+  }
+}

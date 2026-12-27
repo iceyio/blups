@@ -2,10 +2,11 @@ import { cleanup, render, screen } from '@testing-library/svelte'
 import userEvent from '@testing-library/user-event'
 import { afterEach, expect, test, vi } from 'vitest'
 import App from './App.svelte'
-import { FakeSocket, project, refuse, serve, snapshot } from './lib/testing'
+import { FakeSocket, project, refuse, serve, snapshot, stubCanvas } from './lib/testing'
 
 afterEach(() => {
   cleanup()
+  vi.restoreAllMocks()
   vi.unstubAllGlobals()
 })
 
@@ -28,6 +29,7 @@ test('setup asks for the code and a password', async () => {
 })
 
 test('signed out', async () => {
+  stubCanvas({ reducedMotion: true })
   const routes: Record<string, unknown> = { 'GET /api/session': { state: 'ok' }, 'GET /api/history': {} }
   serve(routes)
   render(App)
