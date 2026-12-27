@@ -3,6 +3,7 @@ pub mod docker;
 pub mod project;
 pub mod readings;
 pub mod rules;
+pub mod store;
 pub mod tails;
 
 /// unix ms

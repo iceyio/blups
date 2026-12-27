@@ -1,6 +1,8 @@
 use std::iter::Peekable;
 use std::str::Chars;
 
+use serde::{Deserialize, Serialize};
+
 use crate::Ms;
 
 pub const MAX_LINE: usize = 16 * 1024;
@@ -9,7 +11,7 @@ const TIME_ROOM: usize = 64;
 const HEADER: usize = 8;
 const STDOUT: u8 = 1;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LogLine {
     pub at: Ms,
     pub container: String,

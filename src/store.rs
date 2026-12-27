@@ -1,0 +1,535 @@
+//! sqlite. calls block, so use spawn_blocking from async code
+use std::fs::{DirBuilder, OpenOptions};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use crate::Ms;
+use crate::docker::LogLine;
+use crate::rules::Usual;
+
+const DAY: Ms = 24 * 60 * 60_000;
+const KEEP_MINUTES: Ms = 7 * DAY;
+const KEEP_INCIDENTS: Ms = 14 * DAY;
+const MAX_INCIDENTS: u32 = 200;
+pub const SESSION_LIFE: Ms = 30 * DAY;
+pub const COLORS: u8 = 5;
+
+pub type Result<T> = std::result::Result<T, StoreError>;
+pub type StoreError = Box<dyn std::error::Error + Send + Sync>;
+
+/// averages, `ms` is the median
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Minute {
+    pub at: Ms,
+    pub mem: u64,
+    pub cpu: f32,
+    pub ms: Option<u32>,
+    pub slow: bool,
+}
+
+/// `None` = use the label
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Settings {
+    pub name: Option<String>,
+    pub url: Option<String>,
+    pub color: Option<u8>,
+    pub hidden: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Kind {
+    Crash,
+    NotAnswering,
+    Slow,
+    RamJump,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Incident {
+    pub id: i64,
+    pub project: String,
+    pub kind: Kind,
+    pub start: Ms,
+    pub end: Option<Ms>,
+    pub count: u32,
+    pub container: Option<String>,
+    pub exit_code: Option<i64>,
+    pub oom: bool,
+    pub before: Vec<Minute>,
+    pub lines: Vec<LogLine>,
+}
+
+#[derive(Clone)]
+pub struct Store(Arc<Mutex<Connection>>);
+
+impl Store {
+    pub fn open(dir: &Path) -> Result<Self> {
+        DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        let path = dir.join("blups.db");
+        // sqlite copies this mode to its journal files
+        let file = OpenOptions::new().create(true).append(true).mode(0o600).open(&path)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+
+        let db = Connection::open(path)?;
+        db.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()))?;
+        db.pragma_update(None, "synchronous", "NORMAL")?;
+        db.pragma_update(None, "foreign_keys", true)?;
+        db.pragma_update(None, "cache_size", -512)?;
+        let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version == 0 {
+            db.execute_batch(SCHEMA)?;
+        }
+        // incidents still open from the last run. use the last saved minute as the end
+        db.execute(
+            "UPDATE incidents SET end = max(start, coalesce(
+                (SELECT max(at) FROM minutes WHERE minutes.project = incidents.project), 0)) WHERE end IS NULL",
+            [],
+        )?;
+        Ok(Self(Arc::new(Mutex::new(db))))
+    }
+
+    fn db(&self) -> MutexGuard<'_, Connection> {
+        self.0.lock().unwrap()
+    }
+
+    pub fn add_minute(&self, project: &str, m: &Minute) -> Result<()> {
+        self.db()
+            .prepare_cached(
+                "INSERT OR REPLACE INTO minutes (project, at, mem, cpu, ms, slow) VALUES (?, ?, ?, ?, ?, ?)",
+            )?
+            .execute(params![project, m.at, m.mem as i64, m.cpu, m.ms, m.slow])?;
+        Ok(())
+    }
+
+    pub fn minutes(&self, project: &str, since: Ms) -> Result<Vec<Minute>> {
+        let db = self.db();
+        let mut query =
+            db.prepare_cached("SELECT at, mem, cpu, ms, slow FROM minutes WHERE project = ? AND at >= ? ORDER BY at")?;
+        let rows = query.query_map(params![project, since], |row| {
+            Ok(Minute {
+                at: row.get(0)?,
+                mem: row.get::<_, i64>(1)? as u64,
+                cpu: row.get(2)?,
+                ms: row.get(3)?,
+                slow: row.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn usual(&self, project: &str) -> Result<Usual> {
+        let db = self.db();
+        let checks = db
+            .prepare_cached("SELECT count(ms) FROM minutes WHERE project = ?")?
+            .query_row([project], |row| row.get(0))?;
+        let ms = db
+            .prepare_cached("SELECT ms FROM minutes WHERE project = ? AND ms IS NOT NULL ORDER BY ms LIMIT 1 OFFSET ?")?
+            .query_row(params![project, checks / 2], |row| row.get(0))
+            .optional()?;
+        Ok(Usual { ms, checks })
+    }
+
+    pub fn settings(&self, project: &str) -> Result<Settings> {
+        let found = self
+            .db()
+            .prepare_cached("SELECT name, url, color, hidden FROM projects WHERE key = ?")?
+            .query_row([project], |row| {
+                Ok(Settings { name: row.get(0)?, url: row.get(1)?, color: row.get(2)?, hidden: row.get(3)? })
+            })
+            .optional()?;
+        Ok(found.unwrap_or_default())
+    }
+
+    pub fn set_settings(&self, project: &str, s: &Settings) -> Result<()> {
+        self.palette(project)?;
+        self.db().execute(
+            "UPDATE projects SET name = ?, url = ?, color = ?, hidden = ? WHERE key = ?",
+            params![s.name, s.url, s.color, s.hidden, project],
+        )?;
+        Ok(())
+    }
+
+    pub fn hidden(&self) -> Result<Vec<String>> {
+        self.names("SELECT key FROM projects WHERE hidden ORDER BY key")
+    }
+
+    /// new projects get the least used color
+    pub fn palette(&self, project: &str) -> Result<u8> {
+        let db = self.db();
+        let find = || {
+            db.prepare_cached("SELECT palette FROM projects WHERE key = ?")?
+                .query_row([project], |row| row.get(0))
+                .optional()
+        };
+        if let Some(color) = find()? {
+            return Ok(color);
+        }
+        let mut used = [0u32; COLORS as usize];
+        let mut query = db.prepare_cached("SELECT palette, count(*) FROM projects GROUP BY palette")?;
+        for row in query.query_map([], |row| Ok((row.get::<_, u8>(0)?, row.get(1)?)))? {
+            let (color, count) = row?;
+            if let Some(slot) = used.get_mut(color as usize) {
+                *slot = count;
+            }
+        }
+        let color = (0..COLORS).min_by_key(|color| used[*color as usize]).unwrap_or(0);
+        db.execute("INSERT INTO projects (key, palette) VALUES (?, ?)", params![project, color])?;
+        Ok(color)
+    }
+
+    /// keeps `before` from the first save
+    pub fn save_incident(&self, i: &Incident) -> Result<()> {
+        let lines = if i.lines.is_empty() { None } else { Some(cbor(&i.lines)?) };
+        self.db().execute(
+            "INSERT INTO incidents (id, project, kind, start, end, count, container, exit_code, oom, before, lines)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT (id) DO UPDATE SET end = excluded.end, count = excluded.count,
+                container = excluded.container, exit_code = excluded.exit_code, oom = excluded.oom,
+                lines = coalesce(excluded.lines, lines)",
+            params![
+                i.id,
+                i.project,
+                i.kind as u8,
+                i.start,
+                i.end,
+                i.count,
+                i.container,
+                i.exit_code,
+                i.oom,
+                cbor(&i.before)?,
+                lines
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_lines(&self, id: i64, lines: &[LogLine]) -> Result<()> {
+        self.db().execute("UPDATE incidents SET lines = ? WHERE id = ?", params![cbor(&lines)?, id])?;
+        Ok(())
+    }
+
+    pub fn end_incident(&self, id: i64, at: Ms) -> Result<()> {
+        self.db().execute("UPDATE incidents SET end = ? WHERE id = ?", params![at, id])?;
+        Ok(())
+    }
+
+    pub fn incidents(&self, project: &str) -> Result<Vec<Incident>> {
+        let db = self.db();
+        let mut query = db.prepare_cached(
+            "SELECT id, project, kind, start, end, count, container, exit_code, oom, NULL, NULL
+             FROM incidents WHERE project = ? ORDER BY start DESC, id DESC",
+        )?;
+        let mut rows = query.query([project])?;
+        let mut found = Vec::new();
+        while let Some(row) = rows.next()? {
+            found.push(incident(row)?);
+        }
+        Ok(found)
+    }
+
+    pub fn incident(&self, id: i64) -> Result<Option<Incident>> {
+        let db = self.db();
+        let mut query = db.prepare_cached(
+            "SELECT id, project, kind, start, end, count, container, exit_code, oom, before, lines
+             FROM incidents WHERE id = ?",
+        )?;
+        let mut rows = query.query([id])?;
+        rows.next()?.map(incident).transpose()
+    }
+
+    pub fn projects_with_incidents(&self) -> Result<Vec<String>> {
+        self.names("SELECT DISTINCT project FROM incidents ORDER BY project")
+    }
+
+    fn names(&self, sql: &str) -> Result<Vec<String>> {
+        let db = self.db();
+        let mut query = db.prepare_cached(sql)?;
+        Ok(query.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn secret(&self, name: &str) -> Result<Option<String>> {
+        Ok(self.db().query_row("SELECT value FROM secrets WHERE name = ?", [name], |row| row.get(0)).optional()?)
+    }
+
+    pub fn set_secret(&self, name: &str, value: Option<&str>) -> Result<()> {
+        match value {
+            Some(value) => {
+                self.db().execute("INSERT OR REPLACE INTO secrets (name, value) VALUES (?, ?)", [name, value])?
+            }
+            None => self.db().execute("DELETE FROM secrets WHERE name = ?", [name])?,
+        };
+        Ok(())
+    }
+
+    pub fn add_session(&self, hash: &[u8], now: Ms) -> Result<()> {
+        self.db().execute("INSERT INTO sessions (hash, created) VALUES (?, ?)", params![hash, now])?;
+        Ok(())
+    }
+
+    pub fn has_session(&self, hash: &[u8], now: Ms) -> Result<bool> {
+        Ok(self
+            .db()
+            .prepare_cached("SELECT EXISTS (SELECT 1 FROM sessions WHERE hash = ? AND created > ?)")?
+            .query_row(params![hash, now - SESSION_LIFE], |row| row.get(0))?)
+    }
+
+    pub fn remove_session(&self, hash: &[u8]) -> Result<()> {
+        self.db().execute("DELETE FROM sessions WHERE hash = ?", [hash])?;
+        Ok(())
+    }
+
+    pub fn clear_sessions(&self) -> Result<()> {
+        self.db().execute("DELETE FROM sessions", [])?;
+        Ok(())
+    }
+
+    pub fn tidy(&self, now: Ms) -> Result<()> {
+        let db = self.db();
+        db.execute("DELETE FROM minutes WHERE at < ?", [now - KEEP_MINUTES])?;
+        db.execute(
+            "DELETE FROM incidents WHERE start < ?
+                OR id NOT IN (SELECT id FROM incidents ORDER BY start DESC, id DESC LIMIT ?)",
+            params![now - KEEP_INCIDENTS, MAX_INCIDENTS],
+        )?;
+        db.execute("DELETE FROM sessions WHERE created <= ?", [now - SESSION_LIFE])?;
+        db.execute(
+            "DELETE FROM projects WHERE coalesce(name, url, color, hidden) IS NULL
+                AND key NOT IN (SELECT project FROM minutes) AND key NOT IN (SELECT project FROM incidents)",
+            [],
+        )?;
+        Ok(())
+    }
+}
+
+const SCHEMA: &str = "
+BEGIN;
+CREATE TABLE minutes (
+    project TEXT NOT NULL, at INTEGER NOT NULL, mem INTEGER NOT NULL, cpu REAL NOT NULL, ms INTEGER,
+    slow INTEGER NOT NULL, PRIMARY KEY (project, at)
+) WITHOUT ROWID;
+CREATE TABLE projects (
+    key TEXT PRIMARY KEY, palette INTEGER NOT NULL, name TEXT, url TEXT, color INTEGER, hidden INTEGER
+) WITHOUT ROWID;
+CREATE TABLE incidents (
+    id INTEGER PRIMARY KEY, project TEXT NOT NULL, kind INTEGER NOT NULL, start INTEGER NOT NULL, end INTEGER,
+    count INTEGER NOT NULL, container TEXT, exit_code INTEGER, oom INTEGER NOT NULL, before BLOB, lines BLOB
+);
+CREATE INDEX incidents_by_project ON incidents (project, start);
+CREATE TABLE secrets (name TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE sessions (hash BLOB PRIMARY KEY, created INTEGER NOT NULL) WITHOUT ROWID;
+PRAGMA user_version = 1;
+COMMIT;";
+
+fn incident(row: &Row) -> Result<Incident> {
+    Ok(Incident {
+        id: row.get(0)?,
+        project: row.get(1)?,
+        kind: match row.get::<_, u8>(2)? {
+            0 => Kind::Crash,
+            1 => Kind::NotAnswering,
+            2 => Kind::Slow,
+            _ => Kind::RamJump,
+        },
+        start: row.get(3)?,
+        end: row.get(4)?,
+        count: row.get(5)?,
+        container: row.get(6)?,
+        exit_code: row.get(7)?,
+        oom: row.get(8)?,
+        before: from_cbor(row.get(9)?)?,
+        lines: from_cbor(row.get(10)?)?,
+    })
+}
+
+fn cbor(value: &impl Serialize) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    ciborium::into_writer(value, &mut out)?;
+    Ok(out)
+}
+
+fn from_cbor<T: DeserializeOwned + Default>(bytes: Option<Vec<u8>>) -> Result<T> {
+    Ok(match bytes {
+        Some(bytes) => ciborium::from_reader(bytes.as_slice())?,
+        None => T::default(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    const NOW: Ms = 1_800_000_000_000;
+
+    fn open() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("data")).unwrap();
+        (dir, store)
+    }
+
+    fn minute(at: Ms, ms: Option<u32>) -> Minute {
+        Minute { at, mem: 540_000_000, cpu: 12.5, ms, slow: ms.is_some_and(|ms| ms > 500) }
+    }
+
+    fn incident(id: i64, start: Ms) -> Incident {
+        Incident {
+            id,
+            project: "my forum/über 🫙".into(),
+            kind: Kind::Crash,
+            start,
+            end: None,
+            count: 1,
+            container: Some("web".into()),
+            exit_code: Some(137),
+            oom: true,
+            before: vec![minute(start - 60_000, Some(90)), minute(start, None)],
+            lines: vec![LogLine { at: start, container: "web".into(), err: true, text: "oh nö".into(), cut: false }],
+        }
+    }
+
+    #[test]
+    fn incident_round_trip() {
+        let (_dir, store) = open();
+        let saved = incident(NOW, NOW);
+        store.save_incident(&saved).unwrap();
+        assert_eq!(store.incident(NOW).unwrap(), Some(saved.clone()));
+        assert_eq!(store.incident(1).unwrap(), None);
+        let short = Incident { before: vec![], lines: vec![], ..saved.clone() };
+        assert_eq!(store.incidents(&saved.project).unwrap(), [short]);
+        assert_eq!(store.projects_with_incidents().unwrap(), [saved.project]);
+    }
+
+    #[test]
+    fn a_repeated_crash_keeps_the_first_lines() {
+        let (_dir, store) = open();
+        let mut again = incident(NOW, NOW);
+        store.save_incident(&Incident { lines: vec![], ..again.clone() }).unwrap();
+        store.set_lines(NOW, &again.lines).unwrap();
+        store.save_incident(&Incident { count: 20, exit_code: Some(1), lines: vec![], ..again.clone() }).unwrap();
+        store.end_incident(NOW, NOW + 5).unwrap();
+        (again.count, again.exit_code, again.end) = (20, Some(1), Some(NOW + 5));
+        assert_eq!(store.incident(NOW).unwrap(), Some(again));
+        assert_eq!(store.projects_with_incidents().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn incidents_left_open_are_closed_on_the_next_start() {
+        let (dir, store) = open();
+        store.save_incident(&incident(NOW, NOW)).unwrap();
+        store.add_minute(&incident(1, 1).project, &minute(NOW + 60_000, None)).unwrap();
+        drop(store);
+        let store = Store::open(&dir.path().join("data")).unwrap();
+        assert_eq!(store.incident(NOW).unwrap().unwrap().end, Some(NOW + 60_000));
+    }
+
+    #[test]
+    fn tidy() {
+        let (_dir, store) = open();
+        const DAY: Ms = 24 * 60 * 60_000;
+        for days in [6, 8] {
+            store.add_minute("gitea", &minute(NOW - days * DAY, None)).unwrap();
+        }
+        store.save_incident(&incident(1, NOW - 15 * DAY)).unwrap();
+        store.save_incident(&incident(2, NOW - 13 * DAY)).unwrap();
+        store.tidy(NOW).unwrap();
+        assert_eq!(store.minutes("gitea", 0).unwrap(), [minute(NOW - 6 * DAY, None)]);
+        assert_eq!((store.incident(1).unwrap(), store.incident(2).unwrap().is_some()), (None, true));
+
+        for n in 0..205 {
+            store.save_incident(&incident(1000 + n, NOW - 1000 + n)).unwrap();
+        }
+        store.tidy(NOW).unwrap();
+        let kept = store.incidents(&incident(1, 1).project).unwrap();
+        assert_eq!((kept.len(), kept[0].id, kept[199].id), (200, 1204, 1005));
+    }
+
+    #[test]
+    fn usual() {
+        let (_dir, store) = open();
+        assert_eq!(store.usual("gitea").unwrap(), Usual { ms: None, checks: 0 });
+        for (n, ms) in [Some(100), None, Some(900), Some(80)].into_iter().enumerate() {
+            store.add_minute("gitea", &minute(NOW + n as Ms, ms)).unwrap();
+        }
+        store.add_minute("other", &minute(NOW, Some(5))).unwrap();
+        assert_eq!(store.usual("gitea").unwrap(), Usual { ms: Some(100), checks: 3 });
+    }
+
+    #[test]
+    fn palette_is_stable() {
+        let (dir, store) = open();
+        let names = ["a", "b", "c", "d", "e", "f"];
+        let given = names.map(|name| store.palette(name).unwrap());
+        assert_eq!(given, [0, 1, 2, 3, 4, 0]);
+        drop(store);
+        let store = Store::open(&dir.path().join("data")).unwrap();
+        assert_eq!(names.map(|name| store.palette(name).unwrap()), given);
+        assert_eq!(store.palette("g").unwrap(), 1);
+    }
+
+    #[test]
+    fn settings_round_trip() {
+        let (_dir, store) = open();
+        assert_eq!(store.settings("gitea").unwrap(), Settings::default());
+        let own = Settings { name: Some("Gitea".into()), url: None, color: Some(3), hidden: Some(true) };
+        store.set_settings("gitea", &own).unwrap();
+        assert_eq!(store.settings("gitea").unwrap(), own);
+        assert_eq!(store.hidden().unwrap(), ["gitea"]);
+        // settings survive the project, empty rows don't
+        store.palette("gone").unwrap();
+        store.tidy(NOW).unwrap();
+        assert_eq!(store.settings("gitea").unwrap(), own);
+        assert_eq!(store.palette("new").unwrap(), 1);
+    }
+
+    #[test]
+    fn secrets_and_sessions() {
+        let (_dir, store) = open();
+        assert_eq!(store.secret("password").unwrap(), None);
+        store.set_secret("password", Some("one")).unwrap();
+        store.set_secret("password", Some("two")).unwrap();
+        assert_eq!(store.secret("password").unwrap().as_deref(), Some("two"));
+        store.set_secret("password", None).unwrap();
+        assert_eq!(store.secret("password").unwrap(), None);
+
+        store.add_session(b"hash", NOW).unwrap();
+        assert!(store.has_session(b"hash", NOW + SESSION_LIFE - 1).unwrap());
+        assert!(!store.has_session(b"hash", NOW + SESSION_LIFE).unwrap());
+        assert!(!store.has_session(b"other", NOW).unwrap());
+        store.clear_sessions().unwrap();
+        assert!(!store.has_session(b"hash", NOW).unwrap());
+    }
+
+    #[test]
+    fn files_are_private() {
+        let (dir, store) = open();
+        store.palette("gitea").unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let data = dir.path().join("data");
+        assert_eq!(mode(&data), 0o700);
+        let files: Vec<_> = std::fs::read_dir(&data).unwrap().map(|f| f.unwrap().path()).collect();
+        assert!(files.len() >= 2, "expected the database and its journal: {files:?}");
+        assert!(files.iter().all(|file| mode(file) == 0o600));
+    }
+
+    #[test]
+    fn write_failure_is_an_error_not_a_panic() {
+        let (_dir, store) = open();
+        store.save_incident(&incident(NOW, NOW)).unwrap();
+        {
+            let db = store.db();
+            let pages: i64 = db.query_row("PRAGMA page_count", [], |row| row.get(0)).unwrap();
+            db.query_row(&format!("PRAGMA max_page_count = {pages}"), [], |_| Ok(())).unwrap();
+        }
+        let failed = (0..10_000).find_map(|n| store.add_minute("gitea", &minute(NOW + n, None)).err());
+        assert!(failed.is_some());
+        assert_eq!(store.incidents(&incident(1, 1).project).unwrap().len(), 1);
+    }
+}
