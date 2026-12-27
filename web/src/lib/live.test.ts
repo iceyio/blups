@@ -23,9 +23,10 @@ test('big numbers are numbers', async () => {
   await later(0)
   FakeSocket.all[0].open()
   // 2^34 as 8 bytes, like the server
-  const bytes = Uint8Array.from([0xa1, 0x62, 0x61, 0x74, 0x1b, 0, 0, 0, 4, 0, 0, 0, 0])
+  const text = (words: string) => [0x60 + words.length, ...new TextEncoder().encode(words)]
+  const bytes = Uint8Array.from([0xa2, ...text('at'), 0x1b, 0, 0, 0, 4, 0, 0, 0, 0, ...text('projects'), 0x80])
   FakeSocket.all[0].dispatchEvent(new MessageEvent('message', { data: bytes.buffer }))
-  expect(live.snapshot).toEqual({ at: 17179869184 })
+  expect(live.snapshot).toEqual({ at: 17179869184, projects: [] })
 })
 
 test('reconnect', async () => {
@@ -35,7 +36,7 @@ test('reconnect', async () => {
   await later(0)
   FakeSocket.all[0].open()
   FakeSocket.all[0].say(snapshot([project('gitea', 5e8)]))
-  expect([live.connected, live.snapshot?.projects[0].key, live.history]).toEqual([true, 'gitea', { gitea: [] }])
+  expect([live.connected, live.snapshot?.projects[0].key, live.history.gitea.length]).toEqual([true, 'gitea', 1])
 
   delete routes['GET /api/history']
   FakeSocket.all[0].drop()
@@ -84,6 +85,21 @@ test('a page that wakes up tries at once', async () => {
   expect([FakeSocket.all.length, FakeSocket.all[1].closed, live.connected]).toEqual([3, true, true])
   await later(60_000)
   expect(FakeSocket.all.length, 'only one retry runs').toBe(3)
+})
+
+test('history grows with the page open', async () => {
+  const minute = { at: 1000, mem: 5, cpu: 1, ms: 9, slow: false }
+  serve({ 'GET /api/history': { gitea: [minute] } })
+  stop = live.start(() => {})
+  await later(0)
+  const say = (at: number, mem: number) => FakeSocket.all[0].say(snapshot([project('gitea', mem), project('new', 1)], { at }))
+  say(30_000, 6)
+  expect(live.history).toEqual({ gitea: [minute], new: [{ at: 30_000, mem: 1, cpu: 1, ms: 90, slow: false }] })
+  say(61_000, 7)
+  say(62_000, 8)
+  expect(live.history.gitea.map(({ at, mem }) => [at, mem])).toEqual([[1000, 5], [61_000, 7]])
+  say(61_000 + 3 * 3_600_000, 9)
+  expect(live.history.gitea.map(({ mem }) => mem), 'three hours are enough').toEqual([7, 9])
 })
 
 test('a lost session stops the retries', async () => {

@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest'
-import { ago, bytes, clock } from './format'
+import { ago, bytes, clock, seconds } from './format'
 
 test('bytes', () => {
   expect([540_000_000, 1_400_000_000, 0].map(bytes)).toEqual(['540 MB', '1.4 GB', '0 MB'])
@@ -9,6 +9,7 @@ test('bytes', () => {
 test('clock is in the time zone of the viewer', () => {
   expect(clock(new Date(2026, 11, 27, 14, 2, 59).getTime())).toBe('14:02')
   expect(clock(new Date(2026, 11, 27, 0, 5).getTime())).toBe('00:05')
+  expect(seconds(new Date(2026, 11, 27, 9, 2, 3).getTime())).toBe('09:02:03')
 })
 
 test('ago', () => {

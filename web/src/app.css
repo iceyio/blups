@@ -6,11 +6,18 @@
 }
 
 @layer base {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--color-soft) transparent;
+  }
   body {
     @apply bg-page font-sans leading-snug text-ink;
   }
   button {
     cursor: pointer;
+  }
+  .link {
+    @apply font-medium underline underline-offset-2;
   }
   :focus-visible {
     outline: 3px solid var(--color-ink);

@@ -1,6 +1,7 @@
 // this build doesn't use `eval`, the csp blocks it
 import { Decoder } from 'cbor-x/decode-no-eval'
 import { api, Failed, type History, type Snapshot } from './api'
+import { HOURS_3 } from './spark'
 
 const LONGEST_WAIT = 15_000
 // after this long in the background the connection may be dead
@@ -29,6 +30,8 @@ class Live {
   snapshot = $state.raw<Snapshot | null>(null)
   history = $state.raw<History>({})
   connected = $state(true)
+  // goes up on every connect so others can restart
+  opened = $state(0)
 
   start(signedOut: () => void): () => void {
     let running = true
@@ -63,10 +66,13 @@ class Live {
       socket.addEventListener('open', () => {
         if (!current()) return
         this.connected = true
+        this.opened++
         wait = 1000
       })
       socket.addEventListener('message', ({ data }) => {
-        if (current()) this.snapshot = decode(data)
+        if (!current()) return
+        this.snapshot = decode<Snapshot>(data)
+        this.#remember(this.snapshot)
       })
       socket.addEventListener('close', () => {
         if (current()) lost()
@@ -91,6 +97,18 @@ class Live {
       this.history = {}
       this.connected = true
     }
+  }
+
+  // appends one reading per minute
+  #remember({ at, projects }: Snapshot) {
+    const due = projects.filter(({ key }) => at - (this.history[key]?.at(-1)?.at ?? -Infinity) >= 60_000)
+    if (!due.length) return
+    const history = { ...this.history }
+    for (const { key, mem, cpu, speed } of due) {
+      const minute = { at, mem, cpu, ms: speed.ms, slow: speed.state === 'slow' }
+      history[key] = [...(history[key] ?? []).filter((old) => old.at >= at - HOURS_3), minute]
+    }
+    this.history = history
   }
 }
 

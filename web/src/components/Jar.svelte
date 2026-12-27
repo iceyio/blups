@@ -9,7 +9,7 @@
     snapshot: Snapshot
     selected: string | null
     onboop: (key: string) => void
-    onlittle: () => void
+    onlittle: (keys: string[]) => void
   }
   let { snapshot, selected, onboop, onlittle }: Props = $props()
 
@@ -148,7 +148,7 @@
     if (!was || was.dragging || !sim) return
     sim.poke(was.key, was.x, was.y)
     show()
-    if (was.key === LITTLE) return onlittle()
+    if (was.key === LITTLE) return onlittle(scene.looks.get(LITTLE)?.keys ?? [])
     booped = was.key
     onboop(was.key)
   }

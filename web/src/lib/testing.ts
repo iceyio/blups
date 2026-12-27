@@ -1,7 +1,7 @@
 // server mocks for tests
 import { Encoder } from 'cbor-x'
 import { vi } from 'vitest'
-import type { ProjectNow, Snapshot } from './api'
+import type { ContainerNow, ProjectNow, Snapshot } from './api'
 
 export const project = (key: string, mem: number, more: Partial<ProjectNow> = {}): ProjectNow => ({
   key,
@@ -16,6 +16,18 @@ export const project = (key: string, mem: number, more: Partial<ProjectNow> = {}
   wasMem: null,
   marker: null,
   containers: [],
+  ...more,
+})
+
+export const container = (name: string, more: Partial<ContainerNow> = {}): ContainerNow => ({
+  id: name,
+  name,
+  mem: 1e8,
+  cpu: 1,
+  limit: null,
+  state: 'running',
+  exitCode: null,
+  logDriver: 'json-file',
   ...more,
 })
 
@@ -84,7 +96,7 @@ export function stubCanvas({ reducedMotion }: { reducedMotion: boolean }) {
   }
   const context = new Proxy(known, { get: (all, name: string) => all[name] ?? (() => {}), set: () => true })
   vi.stubGlobal('Path2D', class {})
-  vi.stubGlobal('matchMedia', () => ({ matches: reducedMotion }))
+  vi.stubGlobal('matchMedia', (query: string) => ({ matches: reducedMotion && query.includes('reduced-motion') }))
   vi.stubGlobal('ResizeObserver', class {
     constructor(readonly changed: () => void) {}
     observe() {

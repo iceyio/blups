@@ -8,6 +8,8 @@ export const LITTLE = '\0little'
 
 // size for stopped projects
 const OUTLINE_AREA = 8000
+// share of the jar when there are no memory numbers
+const UNKNOWN_SIZE = 0.06
 // max share of the jar for outlines
 const MOST_OUTLINES = 0.15
 // fits "12 little ones"
@@ -27,10 +29,10 @@ export type Look = {
 
 export type Scene = { jellies: Jelly[]; looks: Map<string, Look>; floor: number; pxPerByte: number }
 
-function look(project: ProjectNow): Look {
+function look(project: ProjectNow, memKnown: boolean): Look {
   const { speed, presence, containers } = project
   const outline = presence !== 'running'
-  const facts = outline ? (presence === 'stopped' ? ['stopped'] : []) : [bytes(project.mem)]
+  const facts = outline ? (presence === 'stopped' ? ['stopped'] : []) : memKnown ? [bytes(project.mem)] : []
   if (!outline && speed.state === 'slow') facts.push(`${speed.ms} ms, usually ${speed.usual}`)
   if (!outline && speed.state === 'down') facts.push('not answering')
   return {
@@ -45,13 +47,14 @@ function look(project: ProjectNow): Look {
 }
 
 // full height = total ram
-export function arrange({ host, projects, systemMem }: Snapshot, width: number, height: number): Scene {
+export function arrange({ host, projects, systemMem, memKnown }: Snapshot, width: number, height: number): Scene {
   const total = Math.max(host.memTotal, 1)
   const pxPerByte = (width * height) / total
   const used = projects.reduce((sum, project) => sum + project.mem, 0) * pxPerByte
   const running = projects.filter((project) => project.presence === 'running')
   const slots = running.map(({ key, mem, problems }) => ({ key, mem, trouble: problems.length > 0 }))
-  const { little } = pack(slots, pxPerByte, used)
+  const { little } = memKnown ? pack(slots, pxPerByte, used) : { little: [] as string[] }
+  const unknownArea = width * height * Math.min(UNKNOWN_SIZE, 0.6 / Math.max(1, running.length))
   const share = (width * height * MOST_OUTLINES) / Math.max(1, projects.length - running.length)
   const outlineArea = Math.max(MIN_AREA, Math.min(OUTLINE_AREA, share))
 
@@ -60,9 +63,9 @@ export function arrange({ host, projects, systemMem }: Snapshot, width: number, 
   for (const project of projects) {
     if (little.includes(project.key)) continue
     const outline = project.presence !== 'running'
-    const area = outline ? outlineArea : Math.max(MIN_AREA, project.mem * pxPerByte)
+    const area = outline ? outlineArea : memKnown ? Math.max(MIN_AREA, project.mem * pxPerByte) : unknownArea
     jellies.push({ key: project.key, area, slack: project.presence === 'stopped' ? SLACK.happy : SLACK[project.face] })
-    looks.set(project.key, look(project))
+    looks.set(project.key, look(project, memKnown))
   }
   if (little.length) {
     const mem = projects.reduce((sum, { key, mem }) => sum + (little.includes(key) ? mem : 0), 0)

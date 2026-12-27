@@ -8,6 +8,10 @@ const time = new Intl.DateTimeFormat('en', { hour: '2-digit', minute: '2-digit',
 
 export const clock = (ms: number): string => time.format(ms)
 
+const precise = new Intl.DateTimeFormat('en', { timeStyle: 'medium', hourCycle: 'h23' })
+
+export const seconds = (ms: number): string => precise.format(ms)
+
 export function ago(ms: number, now: number): string {
   const minutes = Math.floor((now - ms) / 60_000)
   if (minutes < 1) return 'just now'

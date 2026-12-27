@@ -1,13 +1,24 @@
 <script lang="ts">
+  import { tick } from 'svelte'
+  import Elsewhere from './components/Elsewhere.svelte'
   import Entry from './components/Entry.svelte'
   import Headline from './components/Headline.svelte'
   import Jar from './components/Jar.svelte'
-  import { api, type Session } from './lib/api'
+  import Panel from './components/Panel.svelte'
+  import ProjectList from './components/ProjectList.svelte'
+  import { api, type Elsewhere as Other, type Session } from './lib/api'
   import { live } from './lib/live.svelte'
 
   let session = $state<Session | null>(null)
   let unreachable = $state(false)
-  let selected = $state<string | null>(null)
+  let elsewhere = $state.raw<Other[]>([])
+  let selected = $state(fromAddress())
+  let list = $state<ProjectList>()
+  let panel = $state<HTMLElement>()
+
+  const snapshot = $derived(live.snapshot)
+  const project = $derived(snapshot?.projects.find(({ key }) => key === selected) ?? null)
+  const gone = $derived(elsewhere.find(({ key, gone }) => gone && key === selected) ?? null)
 
   async function check() {
     try {
@@ -23,7 +34,40 @@
   $effect(() => {
     if (session === 'ok') return live.start(check)
   })
+
+  const lookElsewhere = () => api.elsewhere().then((found) => (elsewhere = found), () => {})
+  const keys = $derived(snapshot && JSON.stringify(snapshot.projects.map(({ key }) => key).sort()))
+  $effect(() => {
+    if (keys) lookElsewhere()
+  })
+
+  function fromAddress(): string | null {
+    try {
+      return decodeURIComponent(location.hash.slice(1)) || null
+    } catch {
+      return null
+    }
+  }
+
+  async function choose(key: string | null) {
+    if (key === selected) return
+    selected = key
+    history.pushState(null, '', key === null ? location.pathname : `#${encodeURIComponent(key)}`)
+    await tick()
+    if (panel && matchMedia('(max-width: 859.98px)').matches) {
+      const still = matchMedia('(prefers-reduced-motion: reduce)').matches
+      panel.scrollIntoView({ behavior: still ? 'auto' : 'smooth', block: 'start' })
+    }
+  }
+
+  async function unhide(key: string) {
+    await api.change(key, { hidden: false }).catch(() => {})
+    lookElsewhere()
+  }
 </script>
+
+<!-- back/forward and typed urls -->
+<svelte:window onpopstate={() => (selected = fromAddress())} />
 
 {#if unreachable || !live.connected}
   <p role="status" class="fixed inset-x-0 top-0 z-10 bg-mark px-4 py-1.5 text-center font-medium text-mark-ink">
@@ -32,13 +76,50 @@
 {/if}
 
 {#if session === 'ok'}
-  {#if live.snapshot}
+  {#if snapshot}
     <main
-      class="mx-auto grid max-w-340 gap-x-12 gap-y-5 px-4 py-4.5 wide:h-dvh wide:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)] wide:grid-rows-[auto_minmax(0,1fr)] wide:px-11 wide:pt-6.5 wide:pb-7.5"
+      class="mx-auto grid max-w-340 grid-cols-[minmax(0,1fr)] gap-x-12 gap-y-5 px-4 py-4.5 wide:h-dvh wide:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)] wide:grid-rows-[auto_minmax(0,1fr)] wide:gap-y-0 wide:px-11 wide:pt-6.5 wide:pb-7.5"
     >
-      <div class="wide:col-start-2"><Headline text={live.snapshot.headline} host={live.snapshot.host} /></div>
+      <div class="wide:col-start-2 wide:px-1">
+        <Headline text={snapshot.headline} host={snapshot.host} />
+        {#if !snapshot.dockerOk}
+          <p class="mb-3">is docker running, and may blups use its socket? it keeps trying.</p>
+        {:else if !snapshot.memKnown}
+          <p class="mb-3">
+            docker has no memory numbers, because memory accounting is off on this machine.
+            <a class="link" href="https://docs.docker.com/engine/containers/runmetrics/" target="_blank" rel="noreferrer">how to turn it on</a>
+          </p>
+        {/if}
+      </div>
       <div class="grid h-117.5 wide:col-start-1 wide:row-span-2 wide:row-start-1 wide:h-auto">
-        <Jar snapshot={live.snapshot} {selected} onboop={(key) => (selected = key)} onlittle={() => {}} />
+        <Jar {snapshot} {selected} onboop={choose} onlittle={(keys) => list?.show(keys)} />
+      </div>
+      <div class="grid content-start gap-3 wide:col-start-2 wide:flex wide:min-h-0 wide:flex-col">
+        <div class={['relative wide:min-h-0 wide:flex-none wide:overflow-auto wide:p-1', project || gone ? 'wide:max-h-[45%]' : 'wide:max-h-full']}>
+          <ProjectList
+            bind:this={list}
+            {snapshot}
+            history={live.history}
+            {selected}
+            onchoose={(key) => choose(key === selected ? null : key)}
+          />
+          <Elsewhere all={elsewhere} onopen={choose} onunhide={unhide} />
+        </div>
+        {#if selected !== null && (project || gone)}
+          <div bind:this={panel} class="scroll-mt-4 wide:min-h-0 wide:flex-1 wide:p-1">
+            {#key selected}
+              <Panel
+                of={selected}
+                name={project?.name ?? gone!.name}
+                {project}
+                now={snapshot.at}
+                memKnown={snapshot.memKnown}
+                onhide={() => choose(null)}
+                onclose={() => choose(null)}
+              />
+            {/key}
+          </div>
+        {/if}
       </div>
     </main>
   {/if}

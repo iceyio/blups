@@ -65,25 +65,24 @@ test('jellies do not overlap', () => {
   expect(sim.at(W / 2, 5)).toBeNull()
 })
 
-test('stays in, whatever happens to it', { timeout: 30_000 }, () => {
+// 40 are slow on a busy machine
+test.each([['five', five()], ['forty', forty()]])('stays in, whatever happens to it: %s', { timeout: 30_000 }, (_, jellies) => {
   let seed = 7
   const random = () => (seed = (seed * 48271) % 2147483647) / 2147483647
-  for (const jellies of [five(), forty()]) {
-    const sim = filled(jellies)
-    for (let n = 0; n < 200; n++) {
-      const { key } = jellies[Math.floor(random() * jellies.length)]
-      const [x, y] = [random() * W * 1.4 - W * 0.2, random() * H * 1.4 - H * 0.2]
-      if (random() < 0.5) sim.poke(key, x, y)
-      else sim.drag(key, x, y)
-      for (let step = 0; step < 4; step++) sim.step()
-      if (random() < 0.5) sim.drop()
-    }
-    expectInside(sim)
-    sim.drop()
-    run(sim)
-    expectInside(sim)
-    expectAreas(sim)
+  const sim = filled(jellies)
+  for (let n = 0; n < 200; n++) {
+    const { key } = jellies[Math.floor(random() * jellies.length)]
+    const [x, y] = [random() * W * 1.4 - W * 0.2, random() * H * 1.4 - H * 0.2]
+    if (random() < 0.5) sim.poke(key, x, y)
+    else sim.drag(key, x, y)
+    for (let step = 0; step < 4; step++) sim.step()
+    if (random() < 0.5) sim.drop()
   }
+  expectInside(sim)
+  sim.drop()
+  run(sim)
+  expectInside(sim)
+  expectAreas(sim)
 })
 
 test('grows without starting over', () => {

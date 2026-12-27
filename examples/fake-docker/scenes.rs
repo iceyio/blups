@@ -60,14 +60,8 @@ pub fn scene(name: &str) -> Option<Scene> {
         }
         "odd-names" => {
             let long = "a-very-long-project-name-that-somebody-typed-into-a-form-without-thinking-it-over";
-            let names = [
-                "my forum/über 🫙",
-                &long[..80],
-                "<img src=x onerror=alert(1)>",
-                "100% #1?&=",
-                "..",
-                "日本語のプロジェクト",
-            ];
+            let names =
+                ["my forum/über 🫙", &long[..80], "<img src=x onerror=alert(1)>", "100% #1?&=", "日本語のプロジェクト"];
             projects = names.iter().map(|name| project(name, &[("web", 1.0)], 200, 40, 40)).collect();
         }
         _ => return None,
