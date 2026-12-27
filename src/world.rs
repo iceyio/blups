@@ -138,6 +138,8 @@ pub struct SpeedNow {
     pub ms: Option<u32>,
     pub usual: Option<u32>,
     pub url: Option<String>,
+    /// from a traefik rule
+    pub guessed: bool,
     /// from a traefik rule, never worked yet
     pub guess: Option<String>,
 }
@@ -593,7 +595,7 @@ impl World {
         let mut projects: Vec<ProjectNow> = self
             .projects
             .iter()
-            .filter(|(_, project)| project.settings.as_ref().is_some_and(|s| !s.hidden.unwrap_or(project.labels.hide)))
+            .filter(|(_, project)| project.settings.is_some() && !project.hidden())
             .map(|(key, project)| self.project_now(key, project))
             .collect();
 
@@ -632,6 +634,10 @@ impl World {
         }
     }
 
+    pub fn known(&self) -> Vec<(String, String, bool)> {
+        self.projects.iter().map(|(key, project)| (key.clone(), project.name(key), project.hidden())).collect()
+    }
+
     fn project_now(&self, key: &str, project: &Project) -> ProjectNow {
         let mut own: Vec<&Live> = self.containers.values().filter(|live| live.project == key).collect();
         own.sort_by(|a, b| a.info.name.cmp(&b.info.name));
@@ -657,15 +663,14 @@ impl World {
         }
         problems.sort();
 
-        let settings = project.settings.clone().unwrap_or_default();
         let (url, guess) = match project.speed.url.clone() {
             Some((guess, true)) if !project.speed.proven => (None, Some(guess)),
             url => (url.map(|(url, _)| url), None),
         };
         ProjectNow {
             key: key.to_string(),
-            name: settings.name.or_else(|| project.labels.name.clone()).unwrap_or_else(|| key.to_string()),
-            color: settings.color.unwrap_or(0),
+            name: project.name(key),
+            color: project.settings.as_ref().and_then(|s| s.color).unwrap_or(0),
             mem: own.iter().map(|live| live.mem()).sum(),
             cpu: own.iter().map(|live| live.cpu).sum(),
             face: face(&problems),
@@ -682,6 +687,7 @@ impl World {
                 ms: project.speed.last3.back().copied(),
                 usual: project.speed.usual(),
                 url,
+                guessed: matches!(project.speed.url, Some((_, true))),
                 guess,
             },
             was_mem: project.open.iter().find_map(|open| open.was_mem),
@@ -710,6 +716,15 @@ impl Speed {
 }
 
 impl Project {
+    fn name(&self, key: &str) -> String {
+        let own = self.settings.as_ref().and_then(|s| s.name.as_ref());
+        own.or(self.labels.name.as_ref()).map_or_else(|| key.to_string(), String::clone)
+    }
+
+    fn hidden(&self) -> bool {
+        self.settings.as_ref().and_then(|s| s.hidden).unwrap_or(self.labels.hide)
+    }
+
     fn has(&self, kind: Kind) -> bool {
         self.open.iter().any(|open| open.incident.kind == kind)
     }

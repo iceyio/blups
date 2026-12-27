@@ -8,6 +8,9 @@ pub enum Endpoint {
 
 pub struct Config {
     pub docker: Endpoint,
+    pub data: PathBuf,
+    /// only the fake docker changes this
+    pub proc: PathBuf,
 }
 
 impl Config {
@@ -16,7 +19,8 @@ impl Config {
             Ok(host) if !host.is_empty() => endpoint(&host)?,
             _ => Endpoint::Unix("/var/run/docker.sock".into()),
         };
-        Ok(Self { docker })
+        let path = |name, default: &str| std::env::var_os(name).unwrap_or(default.into()).into();
+        Ok(Self { docker, data: path("BLUPS_DATA", "./data"), proc: path("BLUPS_PROC", "/proc") })
     }
 }
 

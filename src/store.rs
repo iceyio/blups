@@ -136,6 +136,12 @@ impl Store {
         Ok(Usual { ms, checks })
     }
 
+    /// after a url change
+    pub fn forget_speed(&self, project: &str) -> Result<()> {
+        self.db().execute("UPDATE minutes SET ms = NULL, slow = 0 WHERE project = ? AND ms IS NOT NULL", [project])?;
+        Ok(())
+    }
+
     pub fn settings(&self, project: &str) -> Result<Settings> {
         let found = self
             .db()
@@ -460,6 +466,16 @@ mod tests {
         }
         store.add_minute("other", &minute(NOW, Some(5))).unwrap();
         assert_eq!(store.usual("gitea").unwrap(), Usual { ms: Some(100), checks: 3 });
+    }
+
+    #[test]
+    fn forget_speed() {
+        let (_dir, store) = open();
+        store.add_minute("gitea", &minute(NOW, Some(900))).unwrap();
+        store.add_minute("discourse", &minute(NOW, Some(900))).unwrap();
+        store.forget_speed("gitea").unwrap();
+        assert_eq!(store.minutes("gitea", 0).unwrap(), [minute(NOW, None)]);
+        assert_eq!(store.minutes("discourse", 0).unwrap(), [minute(NOW, Some(900))]);
     }
 
     #[test]
