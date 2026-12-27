@@ -1,0 +1,11 @@
+services:
+  blups:
+    image: ghcr.io/iceyio/blups:latest
+    restart: unless-stopped
+    ports:
+      # local only. use an ssh tunnel or a reverse proxy with https
+      - 127.0.0.1:7700:7700
+    volumes:
+      # ":ro" doesn't make docker read-only, see compose.proxy.yaml
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./data:/data

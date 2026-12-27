@@ -1,0 +1,9 @@
+*
+!Cargo.toml
+!Cargo.lock
+!build.rs
+!src
+!web
+web/node_modules
+web/dist
+web/test-results
