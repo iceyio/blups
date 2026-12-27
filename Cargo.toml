@@ -38,3 +38,14 @@ tokio-tungstenite = "0.29.0"
 [profile.dev.package]
 argon2.opt-level = 3
 blake2.opt-level = 3
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+
+# hashing needs the speed
+[profile.release.package]
+argon2.opt-level = 3
+blake2.opt-level = 3
