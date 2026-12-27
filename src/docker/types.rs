@@ -1,7 +1,7 @@
 //! only the fields we need. env vars and command lines are dropped while parsing
 use std::collections::BTreeMap;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::Ms;
 
@@ -24,7 +24,7 @@ pub struct Container {
     pub started: Option<Ms>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RunState {
     Running,

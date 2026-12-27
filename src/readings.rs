@@ -1,6 +1,8 @@
 use std::io;
 use std::path::Path;
 
+use serde::Serialize;
+
 use crate::docker::RawStats;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -30,7 +32,8 @@ pub fn cpu_pct(prev: &Reading, now: &Reading) -> f32 {
     if system == 0 { 0.0 } else { (used as f32 / system as f32 * 100.0).min(100.0) }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Host {
     pub mem_total: u64,
     pub mem_available: u64,

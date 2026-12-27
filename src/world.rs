@@ -1,0 +1,820 @@
+//! state machine: inputs in, effects out. no io and no clock, so tests can replay anything
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+
+use serde::Serialize;
+
+use crate::Ms;
+use crate::docker::{Action, Container, DockerEvent, Health, RunState};
+use crate::project::{LabelSettings, group_key, is_one_off, label_settings};
+use crate::readings::{Host, Reading, cpu_pct};
+use crate::rules::{
+    Ending, Face, Named, Problem, SpeedState, Usual, ending, face, headline, is_slow, median, ram_jump,
+};
+use crate::store::{Incident, Kind, Minute, Settings};
+
+const SECOND: Ms = 1000;
+const MINUTE: Ms = 60 * SECOND;
+/// redeploys remove a project for a moment
+const LEAVES_AFTER: Ms = 30 * SECOND;
+/// crash alert clears after this
+const STEADY_AFTER: Ms = MINUTE;
+/// keep the tail long enough to read the last lines
+const KEEP_TAIL: Ms = 10 * SECOND;
+/// logs saved before and after a slowdown or ram jump
+const LOGS_AROUND: Ms = 2 * MINUTE;
+const HISTORY: Ms = 24 * 60 * MINUTE;
+const BEFORE: Ms = 10 * MINUTE;
+const CHECKS_TO_LEARN: u32 = 30;
+
+#[derive(Clone, Debug)]
+pub enum Input {
+    Listed(Vec<Container>),
+    Event(DockerEvent),
+    Read {
+        id: String,
+        reading: Reading,
+    },
+    Host(Host),
+    Checked {
+        project: String,
+        result: Check,
+    },
+    DockerUp(bool),
+    /// `color` is always set here
+    Settings {
+        project: String,
+        settings: Settings,
+    },
+    Usual {
+        project: String,
+        usual: Usual,
+    },
+    Past {
+        project: String,
+        minutes: Vec<Minute>,
+    },
+    Dismiss(String),
+    Tick,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct Check {
+    pub at: Ms,
+    pub ms: Option<u32>,
+    pub status: Option<u16>,
+    pub guessed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Effect {
+    Relist,
+    /// expects `Settings`, `Usual` and `Past` back. the project is hidden until `Settings` arrives
+    Load(String),
+    Follow(String),
+    Unfollow(String),
+    /// same id = update. crashes get their lines later
+    Save(Incident),
+    End {
+        id: i64,
+        at: Ms,
+    },
+    CollectLogs {
+        id: i64,
+        project: String,
+        from: Ms,
+        until: Ms,
+    },
+    WriteMinute {
+        project: String,
+        minute: Minute,
+    },
+    ForgetSpeed(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Snapshot {
+    pub at: Ms,
+    pub docker_ok: bool,
+    pub mem_known: bool,
+    pub headline: String,
+    pub host: Host,
+    pub system_mem: u64,
+    pub projects: Vec<ProjectNow>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectNow {
+    pub key: String,
+    pub name: String,
+    pub color: u8,
+    pub mem: u64,
+    pub cpu: f32,
+    pub face: Face,
+    pub presence: Presence,
+    pub problems: Vec<Problem>,
+    pub speed: SpeedNow,
+    /// (when, ram before)
+    pub was_mem: Option<(Ms, u64)>,
+    /// start of the worst problem
+    pub marker: Option<Ms>,
+    pub containers: Vec<ContainerNow>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Presence {
+    Running,
+    Stopped,
+    /// crashed and nothing is running
+    Fallen,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpeedNow {
+    pub state: SpeedState,
+    pub ms: Option<u32>,
+    pub usual: Option<u32>,
+    pub url: Option<String>,
+    /// from a traefik rule, never worked yet
+    pub guess: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContainerNow {
+    pub id: String,
+    pub name: String,
+    pub mem: u64,
+    pub cpu: f32,
+    pub limit: Option<u64>,
+    pub state: RunState,
+    pub exit_code: Option<i64>,
+    pub log_driver: String,
+}
+
+#[derive(Default)]
+pub struct World {
+    /// shown while docker is down
+    frozen: Option<Snapshot>,
+    /// ignore deaths from before this, we weren't connected
+    up_at: Ms,
+    host: Host,
+    containers: BTreeMap<String, Live>,
+    projects: BTreeMap<String, Project>,
+    /// events for containers we haven't listed yet
+    early: HashMap<String, Early>,
+    unfollow: Vec<(Ms, String)>,
+    collect: Vec<Effect>,
+    minute: Option<Ms>,
+    last_id: i64,
+}
+
+struct Live {
+    info: Container,
+    project: String,
+    reading: Option<Reading>,
+    cpu: f32,
+    signals: Signals,
+    /// start time of the run we follow
+    followed: Option<Option<Ms>>,
+}
+
+#[derive(Default)]
+struct Signals {
+    kill: Option<(Ms, String)>,
+    oom: Option<Ms>,
+}
+
+struct Early {
+    since: Ms,
+    signals: Signals,
+    died: Option<(Ms, i64)>,
+}
+
+#[derive(Default)]
+struct Project {
+    labels: LabelSettings,
+    settings: Option<Settings>,
+    /// when the last container went away
+    gone: Option<Ms>,
+    /// only `docker run` commands so far
+    only_one_off: bool,
+    open: Vec<Open>,
+    speed: Speed,
+    history: VecDeque<(Ms, u64)>,
+    recent: VecDeque<Minute>,
+    sum: Sum,
+}
+
+struct Open {
+    incident: Incident,
+    /// crashes only: service name and last crash
+    who: String,
+    last: Ms,
+    was_mem: Option<(Ms, u64)>,
+}
+
+#[derive(Default)]
+struct Speed {
+    url: Option<(String, bool)>,
+    proven: bool,
+    fails: u32,
+    failing_since: Ms,
+    last3: VecDeque<u32>,
+    slow_since: Option<Ms>,
+    usual: Usual,
+}
+
+#[derive(Default)]
+struct Sum {
+    count: u64,
+    mem: u64,
+    cpu: f32,
+    ms: Vec<u32>,
+    slow: bool,
+}
+
+impl Live {
+    fn running(&self) -> bool {
+        matches!(self.info.state, RunState::Running | RunState::Paused)
+    }
+
+    fn mem(&self) -> u64 {
+        self.reading.and_then(|r| r.mem).unwrap_or(0)
+    }
+
+    /// delayed, so the last lines can still be read
+    fn let_go(&mut self, id: &str, now: Ms, unfollow: &mut Vec<(Ms, String)>) {
+        if self.followed.take().is_some() {
+            unfollow.push((now + KEEP_TAIL, id.to_string()));
+        }
+    }
+
+    fn drop_reading(&mut self) {
+        self.reading = None;
+        self.cpu = 0.0;
+    }
+}
+
+fn early<'a>(all: &'a mut HashMap<String, Early>, id: &str, now: Ms) -> &'a mut Early {
+    all.entry(id.to_string()).or_insert_with(|| Early { since: now, signals: Signals::default(), died: None })
+}
+
+/// same for a container and its replacement
+fn who(c: &Container) -> &str {
+    c.labels.get("com.docker.compose.service").unwrap_or(&c.name)
+}
+
+impl World {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn apply(&mut self, input: Input, now: Ms) -> Vec<Effect> {
+        let mut out = Vec::new();
+        match input {
+            Input::Listed(found) => self.listed(found, now, &mut out),
+            Input::Event(event) => self.event(event, now, &mut out),
+            Input::Read { id, reading } => {
+                if let Some(live) = self.containers.get_mut(&id).filter(|live| live.running()) {
+                    live.cpu = live.reading.map_or(0.0, |prev| cpu_pct(&prev, &reading));
+                    live.reading = Some(reading);
+                }
+            }
+            Input::Host(host) => self.host = host,
+            Input::Checked { project, result } => self.checked(&project, result, &mut out),
+            Input::DockerUp(false) => {
+                if self.frozen.is_none() {
+                    let last = self.snapshot(now);
+                    self.frozen = Some(Snapshot { docker_ok: false, headline: "can't reach docker.".into(), ..last });
+                }
+                for (id, live) in &mut self.containers {
+                    live.let_go(id, now, &mut self.unfollow);
+                }
+                self.minute = None;
+            }
+            Input::DockerUp(true) => {
+                self.frozen = None;
+                self.up_at = now;
+                for project in self.projects.values_mut() {
+                    project.speed.fails = 0;
+                    project.sum = Sum::default();
+                    project.gone = project.gone.map(|_| now);
+                }
+            }
+            Input::Settings { project, settings } => {
+                if let Some(found) = self.projects.get_mut(&project) {
+                    found.settings = Some(settings);
+                    found.settle_url(&project, now, &mut out);
+                }
+            }
+            Input::Usual { project, usual } => {
+                if let Some(speed) = self.projects.get_mut(&project).map(|p| &mut p.speed) {
+                    let checks = usual.checks.max(speed.usual.checks);
+                    speed.usual = Usual { checks, ..usual };
+                    speed.proven |= checks > 0;
+                }
+            }
+            Input::Past { project, minutes } => {
+                if let Some(found) = self.projects.get_mut(&project) {
+                    let newer = std::mem::take(&mut found.recent);
+                    found.history = minutes.iter().map(|m| (m.at, m.mem)).chain(found.history.drain(..)).collect();
+                    found.recent = minutes.into_iter().rev().take(15).rev().chain(newer).collect();
+                }
+            }
+            Input::Dismiss(project) => {
+                if let Some(found) = self.projects.get_mut(&project) {
+                    found.close(|open| open.incident.kind == Kind::Crash, now, &mut out);
+                    if found.gone.is_some() {
+                        self.projects.remove(&project);
+                    }
+                }
+            }
+            Input::Tick if self.frozen.is_none() => self.tick(now, &mut out),
+            Input::Tick => {}
+        }
+        out
+    }
+
+    fn listed(&mut self, found: Vec<Container>, now: Ms, out: &mut Vec<Effect>) {
+        let ids: BTreeSet<&str> = found.iter().map(|c| c.id.as_str()).collect();
+        let gone: Vec<String> = self.containers.keys().filter(|id| !ids.contains(id.as_str())).cloned().collect();
+        for id in gone {
+            self.remove(&id, now);
+        }
+
+        let mut deaths = Vec::new();
+        for c in found {
+            let id = c.id.clone();
+            let project = group_key(&c);
+            if !self.projects.contains_key(&project) {
+                self.projects.insert(project.clone(), Project { only_one_off: true, ..Default::default() });
+                out.push(Effect::Load(project.clone()));
+            }
+            self.projects.entry(project.clone()).and_modify(|p| p.only_one_off &= is_one_off(&c));
+
+            let live = match self.containers.remove(&id) {
+                Some(live) => Live { info: c, project, ..live },
+                None => {
+                    let early = self.early.remove(&id);
+                    if let Some((at, exit_code)) = early.as_ref().and_then(|e| e.died) {
+                        deaths.push((id.clone(), at, exit_code));
+                    }
+                    let signals = early.map(|e| e.signals).unwrap_or_default();
+                    Live { info: c, project, reading: None, cpu: 0.0, signals, followed: None }
+                }
+            };
+            let live = self.containers.entry(id.clone()).or_insert(live);
+            if !live.running() {
+                live.drop_reading();
+                live.let_go(&id, now, &mut self.unfollow);
+            } else if live.followed != Some(live.info.started) {
+                live.followed = Some(live.info.started);
+                self.unfollow.retain(|(_, waiting)| *waiting != id);
+                out.push(Effect::Follow(id));
+            }
+        }
+        for (id, at, exit_code) in deaths {
+            self.died(&id, at, exit_code, now, out);
+        }
+
+        for (key, project) in &mut self.projects {
+            let own: Vec<&Container> =
+                self.containers.values().filter(|live| live.project == *key).map(|live| &live.info).collect();
+            if !own.is_empty() {
+                project.gone = None;
+                project.labels = label_settings(&own);
+                project.settle_url(key, now, out);
+            }
+        }
+        self.leave(now, out);
+    }
+
+    fn event(&mut self, event: DockerEvent, now: Ms, out: &mut Vec<Effect>) {
+        let DockerEvent { at, id, action } = event;
+        if !matches!(action, Action::Kill { .. } | Action::Oom | Action::Stop | Action::Other) {
+            out.push(Effect::Relist);
+        }
+        match action {
+            Action::Kill { signal } => self.signals(&id, now).kill = Some((at, signal)),
+            // docker sends this right before the die event, even after a long stop
+            Action::Stop => self.signals(&id, now).kill = Some((at, "15".into())),
+            Action::Oom => self.signals(&id, now).oom = Some(at),
+            Action::Start => {
+                *self.signals(&id, now) = Signals::default();
+                if let Some(live) = self.containers.get_mut(&id) {
+                    live.info.state = RunState::Running;
+                    live.info.started = Some(at);
+                    live.info.exit_code = None;
+                }
+            }
+            Action::Die { exit_code } => self.died(&id, at, exit_code, now, out),
+            Action::Destroy => {
+                self.remove(&id, now);
+                self.early.remove(&id);
+                self.leave(now, out);
+            }
+            Action::Health(health) => {
+                if let Some(live) = self.containers.get_mut(&id) {
+                    live.info.health = health;
+                }
+            }
+            Action::Create | Action::Pause | Action::Unpause | Action::Rename | Action::Other => {}
+        }
+    }
+
+    fn signals(&mut self, id: &str, now: Ms) -> &mut Signals {
+        match self.containers.get_mut(id) {
+            Some(live) => &mut live.signals,
+            None => &mut early(&mut self.early, id, now).signals,
+        }
+    }
+
+    fn remove(&mut self, id: &str, now: Ms) {
+        if let Some(mut live) = self.containers.remove(id) {
+            live.let_go(id, now, &mut self.unfollow);
+            if !self.containers.values().any(|other| other.project == live.project)
+                && let Some(project) = self.projects.get_mut(&live.project)
+            {
+                project.gone.get_or_insert(now);
+            }
+        }
+    }
+
+    fn leave(&mut self, now: Ms, out: &mut Vec<Effect>) {
+        self.projects.retain(|_, project| {
+            let waits = if project.only_one_off { 0 } else { LEAVES_AFTER };
+            let fell = project.open.iter().any(|open| open.incident.kind == Kind::Crash);
+            let stays = fell || project.gone.is_none_or(|since| now - since < waits);
+            if !stays {
+                project.close(|_| true, now, out);
+            }
+            stays
+        });
+    }
+
+    fn died(&mut self, id: &str, at: Ms, exit_code: i64, now: Ms, out: &mut Vec<Effect>) {
+        let Some(live) = self.containers.get_mut(id) else {
+            early(&mut self.early, id, now).died = Some((at, exit_code));
+            return;
+        };
+        live.info.state = RunState::Exited;
+        live.info.exit_code = Some(exit_code);
+        live.drop_reading();
+        live.let_go(id, now, &mut self.unfollow);
+        if at < self.up_at {
+            return;
+        }
+        let signals = &live.signals;
+        let oom = signals.oom.is_some_and(|when| at - when <= MINUTE);
+        let kill = signals.kill.as_ref().map(|(at, signal)| (*at, signal.as_str()));
+        let how = ending(exit_code, oom, kill, live.info.stop_signal.as_deref(), at, is_one_off(&live.info));
+        if !matches!(how, Ending::Crashed { .. }) {
+            return;
+        }
+        let Some(project) = self.projects.get_mut(&live.project) else { return };
+        let who = who(&live.info);
+        let same = |open: &&mut Open| open.incident.kind == Kind::Crash && open.who == who;
+        if let Some(open) = project.open.iter_mut().find(same) {
+            open.last = at;
+            open.incident.count += 1;
+            (open.incident.exit_code, open.incident.oom) = (Some(exit_code), oom);
+            open.incident.container = Some(live.info.name.clone());
+            out.push(Effect::Save(open.incident.clone()));
+            return;
+        }
+        let open = project.begin(&live.project, Kind::Crash, at, &mut self.last_id);
+        open.who = who.to_string();
+        (open.incident.exit_code, open.incident.oom) = (Some(exit_code), oom);
+        open.incident.container = Some(live.info.name.clone());
+        out.push(Effect::Save(open.incident.clone()));
+    }
+
+    fn checked(&mut self, key: &str, check: Check, out: &mut Vec<Effect>) {
+        // no answer is expected while docker is down or the project is stopped
+        let running = self.containers.values().any(|live| live.project == key && live.running());
+        let Some(project) = self.projects.get_mut(key).filter(|_| running && self.frozen.is_none()) else { return };
+        let speed = &mut project.speed;
+        if speed.url.as_ref().is_none_or(|(_, guessed)| *guessed != check.guessed) {
+            return;
+        }
+        let answered = check.ms.filter(|_| check.status.is_some_and(|status| status < 500));
+        // traefik sends 404 for unknown hosts, so that doesn't confirm a guess
+        let Some(ms) = answered.filter(|_| speed.proven || !check.guessed || check.status != Some(404)) else {
+            if speed.fails == 0 {
+                speed.failing_since = check.at;
+            }
+            speed.fails += 1;
+            if speed.proven && speed.fails == 2 {
+                let since = speed.failing_since;
+                let open = project.begin(key, Kind::NotAnswering, since, &mut self.last_id);
+                self.collect.push(open.logs_around());
+                out.push(Effect::Save(open.incident.clone()));
+            }
+            return;
+        };
+        speed.proven = true;
+        speed.fails = 0;
+        speed.usual.checks += 1;
+        speed.last3.push_back(ms);
+        if speed.last3.len() > 3 {
+            speed.last3.pop_front();
+        }
+        project.sum.ms.push(ms);
+        let (mut slow, mut since) = (false, check.at);
+        if let Some(usual) = speed.usual() {
+            if is_slow(&[ms; 3], usual) {
+                since = *speed.slow_since.get_or_insert(check.at);
+            } else {
+                speed.slow_since = None;
+            }
+            slow = is_slow(speed.last3.make_contiguous(), usual);
+        }
+        project.close(|open| open.incident.kind == Kind::NotAnswering, check.at, out);
+        if !slow {
+            project.close(|open| open.incident.kind == Kind::Slow, check.at, out);
+        } else if !project.has(Kind::Slow) {
+            let open = project.begin(key, Kind::Slow, since, &mut self.last_id);
+            self.collect.push(open.logs_around());
+            out.push(Effect::Save(open.incident.clone()));
+        }
+    }
+
+    fn tick(&mut self, now: Ms, out: &mut Vec<Effect>) {
+        let minute = now - now % MINUTE;
+        let ended = self.minute.replace(minute).filter(|last| *last != minute);
+        for (key, project) in &mut self.projects {
+            let own = || self.containers.values().filter(|live| live.project == *key);
+            if let Some(at) = ended
+                && let Some(written) = project.end_minute(at)
+            {
+                project.judge_ram(key, written, now, &mut self.last_id, &mut self.collect, out);
+                out.push(Effect::WriteMinute { project: key.clone(), minute: written });
+            }
+            if own().any(|live| live.reading.is_some()) {
+                project.sum.count += 1;
+                project.sum.mem += own().map(Live::mem).sum::<u64>();
+                project.sum.cpu += own().map(|live| live.cpu).sum::<f32>();
+                project.sum.slow |= project.has(Kind::Slow);
+            }
+            if !own().any(Live::running) {
+                project.speed.fails = 0;
+                project.speed.last3.clear();
+                project.close(|open| open.incident.kind != Kind::Crash, now, out);
+            }
+            // same service, started after the crash and still up
+            project.close(
+                |open| {
+                    open.incident.kind == Kind::Crash
+                        && own().any(|live| {
+                            live.running()
+                                && who(&live.info) == open.who
+                                && live.info.started.is_some_and(|at| at >= open.last && now - at >= STEADY_AFTER)
+                        })
+                },
+                now,
+                out,
+            );
+        }
+        self.leave(now, out);
+
+        out.extend(self.unfollow.extract_if(.., |(at, _)| *at <= now).map(|(_, id)| Effect::Unfollow(id)));
+        out.extend(self.collect.extract_if(.., |e| matches!(e, Effect::CollectLogs { until, .. } if *until <= now)));
+        self.early.retain(|_, early| now - early.since < MINUTE);
+    }
+
+    pub fn snapshot(&self, now: Ms) -> Snapshot {
+        if let Some(frozen) = &self.frozen {
+            return Snapshot { at: now, ..frozen.clone() };
+        }
+        let mut projects: Vec<ProjectNow> = self
+            .projects
+            .iter()
+            .filter(|(_, project)| project.settings.as_ref().is_some_and(|s| !s.hidden.unwrap_or(project.labels.hide)))
+            .map(|(key, project)| self.project_now(key, project))
+            .collect();
+
+        if self.host.mem_available * 10 < self.host.mem_total
+            && let Some(largest) = projects.iter_mut().filter(|p| p.mem > 0).max_by_key(|p| p.mem)
+        {
+            largest.problems.push(Problem::MachineTight);
+            largest.problems.sort();
+            largest.face = face(&largest.problems);
+        }
+
+        let named: Vec<Named> = projects
+            .iter()
+            .map(|p| Named {
+                name: &p.name,
+                problems: &p.problems,
+                mem: p.mem,
+                fell_at: self.projects[&p.key]
+                    .open
+                    .iter()
+                    .filter(|open| open.incident.kind == Kind::Crash)
+                    .map(|open| open.last)
+                    .max(),
+            })
+            .collect();
+        let used = self.host.mem_total.saturating_sub(self.host.mem_available);
+        let mut readings = self.containers.values().filter_map(|live| live.reading).peekable();
+        Snapshot {
+            at: now,
+            docker_ok: true,
+            mem_known: readings.peek().is_none() || readings.any(|r| r.mem.is_some()),
+            headline: headline(&named, &self.host, now),
+            host: self.host,
+            system_mem: used.saturating_sub(projects.iter().map(|p| p.mem).sum()),
+            projects,
+        }
+    }
+
+    fn project_now(&self, key: &str, project: &Project) -> ProjectNow {
+        let mut own: Vec<&Live> = self.containers.values().filter(|live| live.project == key).collect();
+        own.sort_by(|a, b| a.info.name.cmp(&b.info.name));
+
+        let mut problems: Vec<Problem> = project
+            .open
+            .iter()
+            .map(|open| match open.incident.kind {
+                Kind::Crash => Problem::FellOver { container: open.incident.container.clone().unwrap_or_default() },
+                Kind::NotAnswering => Problem::NotAnswering,
+                Kind::Slow => Problem::Slow,
+                Kind::RamJump => Problem::RamJump,
+            })
+            .collect();
+        for live in own.iter().filter(|live| live.running()) {
+            let container = || live.info.name.clone();
+            if live.info.mem_limit.is_some_and(|limit| live.mem() as f64 > limit as f64 * 0.9) {
+                problems.push(Problem::NearLimit { container: container() });
+            }
+            if live.info.health == Health::Unhealthy {
+                problems.push(Problem::Unhealthy { container: container() });
+            }
+        }
+        problems.sort();
+
+        let settings = project.settings.clone().unwrap_or_default();
+        let (url, guess) = match project.speed.url.clone() {
+            Some((guess, true)) if !project.speed.proven => (None, Some(guess)),
+            url => (url.map(|(url, _)| url), None),
+        };
+        ProjectNow {
+            key: key.to_string(),
+            name: settings.name.or_else(|| project.labels.name.clone()).unwrap_or_else(|| key.to_string()),
+            color: settings.color.unwrap_or(0),
+            mem: own.iter().map(|live| live.mem()).sum(),
+            cpu: own.iter().map(|live| live.cpu).sum(),
+            face: face(&problems),
+            presence: if own.iter().any(|live| live.running()) {
+                Presence::Running
+            } else if project.has(Kind::Crash) {
+                Presence::Fallen
+            } else {
+                Presence::Stopped
+            },
+            problems,
+            speed: SpeedNow {
+                state: project.speed_state(),
+                ms: project.speed.last3.back().copied(),
+                usual: project.speed.usual(),
+                url,
+                guess,
+            },
+            was_mem: project.open.iter().find_map(|open| open.was_mem),
+            marker: project.open.iter().min_by_key(|o| (o.incident.kind, o.incident.start)).map(|o| o.incident.start),
+            containers: own
+                .iter()
+                .map(|live| ContainerNow {
+                    id: live.info.id.clone(),
+                    name: live.info.name.clone(),
+                    mem: live.mem(),
+                    cpu: live.cpu,
+                    limit: live.info.mem_limit,
+                    state: live.info.state,
+                    exit_code: live.info.exit_code,
+                    log_driver: live.info.log_driver.clone(),
+                })
+                .collect(),
+        }
+    }
+}
+
+impl Speed {
+    fn usual(&self) -> Option<u32> {
+        self.usual.ms.filter(|_| self.usual.checks >= CHECKS_TO_LEARN)
+    }
+}
+
+impl Project {
+    fn has(&self, kind: Kind) -> bool {
+        self.open.iter().any(|open| open.incident.kind == kind)
+    }
+
+    /// app > label > guess
+    fn settle_url(&mut self, key: &str, now: Ms, out: &mut Vec<Effect>) {
+        // wait for the settings, they can override the label
+        let Some(settings) = &self.settings else { return };
+        let url = settings
+            .url
+            .clone()
+            .or_else(|| self.labels.url.clone())
+            .map(|url| (url, false))
+            .or_else(|| self.labels.guessed_url.clone().map(|url| (url, true)));
+        if url == self.speed.url {
+            return;
+        }
+        if self.speed.url.is_some() {
+            self.close(|open| matches!(open.incident.kind, Kind::Slow | Kind::NotAnswering), now, out);
+            self.speed = Speed::default();
+            out.push(Effect::ForgetSpeed(key.to_string()));
+        }
+        self.speed.url = url;
+    }
+
+    fn speed_state(&self) -> SpeedState {
+        match &self.speed {
+            Speed { url: None, .. } => SpeedState::NoUrl,
+            Speed { proven: false, .. } => SpeedState::Unproven,
+            _ if self.has(Kind::NotAnswering) => SpeedState::Down,
+            speed if speed.usual().is_none() => SpeedState::Learning,
+            _ if self.has(Kind::Slow) => SpeedState::Slow,
+            _ => SpeedState::Fine,
+        }
+    }
+
+    fn begin(&mut self, key: &str, kind: Kind, start: Ms, last_id: &mut i64) -> &mut Open {
+        *last_id = start.max(*last_id + 1);
+        let incident = Incident {
+            id: *last_id,
+            project: key.to_string(),
+            kind,
+            start,
+            end: None,
+            count: 1,
+            container: None,
+            exit_code: None,
+            oom: false,
+            before: self.recent.iter().filter(|m| m.at <= start && m.at > start - BEFORE).copied().collect(),
+            lines: vec![],
+        };
+        self.open.push(Open { incident, who: String::new(), last: start, was_mem: None });
+        self.open.last_mut().expect("just pushed")
+    }
+
+    fn close(&mut self, which: impl Fn(&Open) -> bool, now: Ms, out: &mut Vec<Effect>) {
+        out.extend(
+            self.open.extract_if(.., |open| which(open)).map(|open| Effect::End { id: open.incident.id, at: now }),
+        );
+    }
+
+    fn end_minute(&mut self, at: Ms) -> Option<Minute> {
+        let sum = std::mem::take(&mut self.sum);
+        if sum.count == 0 {
+            return None;
+        }
+        let ms = (!sum.ms.is_empty()).then(|| median(sum.ms.into_iter()));
+        let minute = Minute { at, mem: sum.mem / sum.count, cpu: sum.cpu / sum.count as f32, ms, slow: sum.slow };
+        self.recent.push_back(minute);
+        if self.recent.len() > 15 {
+            self.recent.pop_front();
+        }
+        self.history.push_back((at, minute.mem));
+        while self.history.front().is_some_and(|(old, _)| at - old > HISTORY) {
+            self.history.pop_front();
+        }
+        Some(minute)
+    }
+
+    fn judge_ram(
+        &mut self,
+        key: &str,
+        minute: Minute,
+        now: Ms,
+        last_id: &mut i64,
+        collect: &mut Vec<Effect>,
+        out: &mut Vec<Effect>,
+    ) {
+        let Some(start) = ram_jump(self.history.make_contiguous(), minute.mem) else {
+            self.close(|open| open.incident.kind == Kind::RamJump, now, out);
+            return;
+        };
+        if !self.has(Kind::RamJump) {
+            let was_mem = self.history.iter().find(|(at, _)| *at == start).copied();
+            let open = self.begin(key, Kind::RamJump, start, last_id);
+            open.was_mem = was_mem;
+            collect.push(open.logs_around());
+            out.push(Effect::Save(open.incident.clone()));
+        }
+    }
+}
+
+impl Open {
+    fn logs_around(&self) -> Effect {
+        let Incident { id, project, start, .. } = &self.incident;
+        Effect::CollectLogs { id: *id, project: project.clone(), from: start - LOGS_AROUND, until: start + LOGS_AROUND }
+    }
+}
