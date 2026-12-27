@@ -20,7 +20,7 @@ use tokio::time::{MissedTickBehavior, interval, sleep};
 
 use crate::auth::{Auth, Refused};
 use crate::docker::{DockerError, LogLine};
-use crate::runner::{Elsewhere, Handle};
+use crate::runner::{Elsewhere, Handle, Logs};
 use crate::speed::valid_url;
 use crate::store::{COLORS, Incident, Minute, SESSION_LIFE, Settings, StoreError};
 use crate::world::Snapshot;
@@ -29,8 +29,9 @@ use crate::{Ms, now};
 const COOKIE: &str = "blups";
 const HOUR: Ms = 60 * 60_000;
 const LINES: usize = 200;
-/// could be days of logs, the live stream sends the rest
+/// could be days of logs, so the page loads them in chunks
 const LINES_FROM: usize = 1000;
+const BEFORE_MARKER: Ms = 2 * 60_000;
 const MAX_NAME: usize = 80;
 
 struct App {
@@ -274,14 +275,22 @@ async fn history(State(app): Shared) -> Json<BTreeMap<String, Vec<Minute>>> {
 
 #[derive(Deserialize)]
 struct Range {
+    around: Option<Ms>,
     from: Option<Ms>,
     before: Option<Ms>,
 }
 
 async fn logs(State(app): Shared, Path(key): Path<String>, Query(range): Query<Range>) -> Answer<Response> {
-    let limit = if range.from.is_some() { LINES_FROM } else { LINES };
-    let found = app.handle.logs(&key, range.from, range.before, limit).await?;
-    Ok(Json(json!({"lines": found.lines, "unreadable": found.unreadable})).into_response())
+    let read = |from, before, limit| app.handle.logs(&key, from, before, limit);
+    let found = if let Some(at) = range.around {
+        let mut before = read(Some(at - BEFORE_MARKER), Some(at), LINES_FROM / 2).await?;
+        let after = read(Some(at), None, LINES_FROM / 2).await?;
+        before.lines.extend(after.lines);
+        Logs { lines: before.lines, ..after }
+    } else {
+        read(range.from, range.before, if range.from.is_some() { LINES_FROM } else { LINES }).await?
+    };
+    Ok(Json(json!({"lines": found.lines, "unreadable": found.unreadable, "more": found.more})).into_response())
 }
 
 async fn live_logs(

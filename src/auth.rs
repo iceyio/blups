@@ -19,6 +19,8 @@ const ALPHABET: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 pub struct Auth {
     store: Store,
     tries: Mutex<VecDeque<Instant>>,
+    /// sessions that couldn't be saved (disk full): token hash + the password hash it belongs to
+    unsaved: Mutex<Vec<([u8; 32], String)>>,
     /// 7 mb per hash, so one at a time
     hashing: tokio::sync::Mutex<()>,
 }
@@ -43,7 +45,7 @@ impl From<crate::store::StoreError> for Refused {
 
 impl Auth {
     pub fn new(store: Store) -> Self {
-        Self { store, tries: Mutex::default(), hashing: Default::default() }
+        Self { store, tries: Mutex::default(), unsaved: Mutex::default(), hashing: Default::default() }
     }
 
     pub fn is_set_up(&self) -> Result<bool> {
@@ -100,16 +102,33 @@ impl Auth {
         let mut random = [0; 32];
         getrandom::fill(&mut random)?;
         let token = hex(&random);
-        self.store.add_session(&digest(&token), now())?;
+        if let Err(error) = self.store.add_session(&digest(&token), now()) {
+            let hash = self.store.secret(PASSWORD)?.ok_or(error)?;
+            self.unsaved.lock().unwrap().push((digest(&token), hash));
+        }
         Ok(token)
     }
 
     pub fn knows(&self, token: &str) -> bool {
-        self.store.has_session(&digest(token), now()).unwrap_or(false)
+        let token = digest(token);
+        self.store.has_session(&token, now()).unwrap_or(false) || self.knows_unsaved(&token)
+    }
+
+    fn knows_unsaved(&self, token: &[u8; 32]) -> bool {
+        let unsaved = self.unsaved.lock().unwrap();
+        let Some((_, hash)) = unsaved.iter().find(|(known, _)| known == token) else { return false };
+        // a password change ends these too, even from another process
+        self.store.secret(PASSWORD).is_ok_and(|now| now.as_ref() == Some(hash))
     }
 
     pub fn log_out(&self, token: &str) -> Result<()> {
-        self.store.remove_session(&digest(token))
+        let token = digest(token);
+        let mut unsaved = self.unsaved.lock().unwrap();
+        if let Some(place) = unsaved.iter().position(|(known, _)| *known == token) {
+            unsaved.swap_remove(place);
+            return Ok(());
+        }
+        self.store.remove_session(&token)
     }
 
     /// shared by everyone, addresses are easy to change
@@ -174,6 +193,24 @@ mod tests {
         assert!(tokio::time::timeout(std::time::Duration::from_millis(300), &mut login).await.is_err());
         drop(busy);
         assert!(login.await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_login_that_cannot_be_saved_ends_with_the_password() {
+        let (dir, auth) = auth();
+        auth.set_up(&auth.new_code().unwrap(), "correct horse").await.unwrap();
+        let db = rusqlite::Connection::open(dir.path().join("blups.db")).unwrap();
+        db.execute_batch("DROP TABLE sessions").unwrap();
+        let token = auth.log_in("correct horse").await.unwrap();
+        assert!(auth.knows(&token) && !auth.knows("made up"));
+        // reset-password runs in another process
+        auth.store.set_secret(PASSWORD, None).unwrap();
+        assert!(!auth.knows(&token));
+
+        auth.set_up(&auth.new_code().unwrap(), "another one").await.unwrap();
+        let token = auth.log_in("another one").await.unwrap();
+        auth.log_out(&token).unwrap();
+        assert!(!auth.knows(&token));
     }
 
     #[test]

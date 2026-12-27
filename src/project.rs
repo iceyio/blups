@@ -55,10 +55,10 @@ pub fn traefik_url(labels: &BTreeMap<String, String>) -> Option<String> {
     })
 }
 
-/// a command run by hand, exit codes don't matter. services use `--rm` too, so that alone isn't enough
+/// a command run by hand, exit codes don't matter. needs both `--rm` and a tty, services can have either
 pub fn is_one_off(c: &Container) -> bool {
     label(c, "com.docker.compose.oneoff").is_some_and(|value| value.eq_ignore_ascii_case("true"))
-        || (c.auto_remove && c.tty)
+        || (c.tty && (c.auto_remove || c.attach_stdin))
 }
 
 #[cfg(test)]
@@ -81,6 +81,7 @@ mod tests {
             health: Health::None,
             mem_limit: None,
             tty: false,
+            attach_stdin: false,
             auto_remove: false,
             stop_signal: None,
             log_driver: "json-file".into(),
@@ -162,6 +163,10 @@ mod tests {
         let service = container("a", &[("com.docker.compose.oneoff", "False")]);
         let removed = Container { auto_remove: true, ..container("a", &[]) };
         let shell = Container { tty: true, ..removed.clone() };
-        assert_eq!([&run, &service, &removed, &shell].map(is_one_off), [true, false, false, true]);
+        // `docker run -it ubuntu` vs a service with `tty: true`
+        let kept = Container { tty: true, attach_stdin: true, ..container("a", &[]) };
+        let console = Container { tty: true, ..container("a", &[]) };
+        let all = [&run, &service, &removed, &shell, &kept, &console];
+        assert_eq!(all.map(is_one_off), [true, false, false, true, true, false]);
     }
 }

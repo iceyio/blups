@@ -11,7 +11,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep, sleep_until, timeout};
 
 use crate::config::Config;
-use crate::docker::{Container, Decoder, Docker, DockerError, LogLine, LogQuery, RunState};
+use crate::docker::{Action, Container, Decoder, Docker, DockerError, LogLine, LogQuery, RunState};
 use crate::project::group_key;
 use crate::readings::{read_host, reading};
 use crate::speed::{check, client};
@@ -29,7 +29,7 @@ const CHECK_EVERY: Duration = Duration::from_secs(30);
 /// docker writes the last log lines shortly after the die event
 const LAST_WORDS: Duration = Duration::from_millis(500);
 const INCIDENT_LINES: usize = 500;
-/// some changes have no event, like `docker update`
+/// in case we missed an event
 const LIST_ANYWAY: Duration = Duration::from_secs(60);
 
 type Containers = Arc<HashMap<String, Container>>;
@@ -78,6 +78,8 @@ pub struct Following {
 pub struct Logs {
     pub lines: Vec<LogLine>,
     pub unreadable: Vec<Unreadable>,
+    /// there are newer lines than `limit` allowed
+    pub more: bool,
 }
 
 /// the logging driver can't be read
@@ -105,6 +107,9 @@ impl Drop for Watching {
 }
 
 pub async fn start(config: Config, docker: Docker, store: Store) -> Handle {
+    // fails on a full disk, they stay open then
+    _ = store.end_left_open();
+    let last_id = store.last_incident().unwrap_or(0);
     let (messages, inbox) = unbounded_channel();
     let (keep, to_keep) = unbounded_channel();
     let shared = Arc::new(Shared {
@@ -119,7 +124,7 @@ pub async fn start(config: Config, docker: Docker, store: Store) -> Handle {
         relist: Notify::new(),
         tails: Mutex::default(),
     });
-    let world = World::new();
+    let world = World::new(last_id);
     let (publish, snapshots) = watch::channel(Arc::new(world.snapshot(now())));
     tokio::spawn(run_world(shared.clone(), world, inbox, publish));
     tokio::spawn(run_keeper(shared.clone(), to_keep));
@@ -421,6 +426,9 @@ async fn run_events(shared: Arc<Shared>) {
                 event = events.next() => match event {
                     Some(Ok(event)) => {
                         since = Some(event.at + 1);
+                        if event.action == Action::Update {
+                            shared.docker.forget(&event.id);
+                        }
                         shared.send(Input::Event(event));
                     }
                     Some(Err(DockerError::Bad(_))) => {}
@@ -525,7 +533,7 @@ impl Handle {
         Watching(self.shared.clone())
     }
 
-    /// `from`: first `limit` lines after it. `before`: last `limit` lines before it
+    /// `from`: first `limit` lines after it. `before`: last `limit` lines before it. both: last `limit` in between
     pub async fn logs(
         &self,
         project: &str,
@@ -545,7 +553,8 @@ impl Handle {
             }
         }
         logs.lines.sort_by_key(|line| line.at);
-        if from.is_some() {
+        if from.is_some() && before.is_none() {
+            logs.more = logs.lines.len() > limit;
             logs.lines.truncate(limit);
         } else {
             logs.lines.drain(..logs.lines.len().saturating_sub(limit));
@@ -564,8 +573,15 @@ impl Handle {
         if let Some(from) = from {
             let query = LogQuery { since: Some(from), until: before, ..Default::default() };
             let read = self.shared.read(c, query, |line| {
+                if before.is_some_and(|before| line.at >= before) {
+                    return false;
+                }
                 lines.push_back(line);
-                lines.len() < limit
+                // one extra to know if there's more
+                if before.is_some() && lines.len() > limit {
+                    lines.pop_front();
+                }
+                lines.len() <= limit
             });
             read.await?;
             return Ok(lines);

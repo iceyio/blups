@@ -228,6 +228,8 @@ struct Speed {
     last3: VecDeque<u32>,
     slow_since: Option<Ms>,
     usual: Usual,
+    /// the url `usual` belongs to
+    of: Option<String>,
 }
 
 #[derive(Default)]
@@ -267,12 +269,16 @@ fn early<'a>(all: &'a mut HashMap<String, Early>, id: &str, now: Ms) -> &'a mut 
 
 /// same for a container and its replacement
 fn who(c: &Container) -> &str {
-    c.labels.get("com.docker.compose.service").unwrap_or(&c.name)
+    let name = c.labels.get("com.docker.compose.service").unwrap_or(&c.name);
+    // coolify adds the deploy time to the name
+    let is_time = |end: &str| end.len() > 8 && end.bytes().all(|b| b.is_ascii_digit() || b == b'T');
+    name.rsplit_once('-').filter(|(_, end)| is_time(end)).map_or(name, |(service, _)| service)
 }
 
 impl World {
-    pub fn new() -> Self {
-        Self::default()
+    /// highest saved incident id
+    pub fn new(last_id: i64) -> Self {
+        Self { last_id, ..Self::default() }
     }
 
     pub fn apply(&mut self, input: Input, now: Ms) -> Vec<Effect> {
@@ -424,7 +430,7 @@ impl World {
                     live.info.health = health;
                 }
             }
-            Action::Create | Action::Pause | Action::Unpause | Action::Rename | Action::Other => {}
+            Action::Create | Action::Pause | Action::Unpause | Action::Rename | Action::Update | Action::Other => {}
         }
     }
 
@@ -744,10 +750,19 @@ impl Project {
         }
         if self.speed.url.is_some() {
             self.close(|open| matches!(open.incident.kind, Kind::Slow | Kind::NotAnswering), now, out);
-            self.speed = Speed::default();
-            out.push(Effect::ForgetSpeed(key.to_string()));
+        }
+        // `docker compose down` stops containers one by one, so the url can disappear briefly
+        if let Some((new, _)) = &url
+            && self.speed.of.as_ref() != Some(new)
+        {
+            if self.speed.of.is_some() {
+                self.speed = Speed::default();
+                out.push(Effect::ForgetSpeed(key.to_string()));
+            }
+            self.speed.of = Some(new.clone());
         }
         self.speed.url = url;
+        self.speed.fails = 0;
     }
 
     fn speed_state(&self) -> SpeedState {

@@ -11,11 +11,13 @@ use blups::now;
 use blups::runner::start;
 use blups::store::{Incident, Kind, Store};
 use blups::web::router;
+use blups::world::Snapshot;
 use ciborium::Value as Cbor;
 use fake::{FakeContainer, FakeDocker};
 use futures_util::StreamExt;
 use reqwest::{Client, Method, RequestBuilder, Response};
 use serde_json::{Value, json};
+use tokio::sync::watch;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
@@ -29,6 +31,7 @@ struct Site {
     auth: Arc<Auth>,
     store: Store,
     fake: Arc<FakeDocker>,
+    snapshots: watch::Receiver<Arc<Snapshot>>,
     cookie: Option<String>,
     _dir: tempfile::TempDir,
 }
@@ -50,9 +53,10 @@ async fn fresh() -> Site {
     let auth = Arc::new(Auth::new(store.clone()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let host = listener.local_addr().unwrap().to_string();
+    let snapshots = handle.snapshots.clone();
     let app = router(handle, auth.clone());
     tokio::spawn(async move { axum::serve(listener, app).await });
-    Site { host, client: Client::new(), auth, store, fake, cookie: None, _dir: dir }
+    Site { host, client: Client::new(), auth, store, fake, snapshots, cookie: None, _dir: dir }
 }
 
 async fn site() -> Site {
@@ -286,6 +290,37 @@ async fn odd_keys() {
     );
     let elsewhere = site.json("/api/elsewhere").await;
     assert_eq!(elsewhere, json!([{"key": ODD, "name": "Über", "hidden": true, "gone": false}]));
+}
+
+#[tokio::test]
+async fn logs_around_a_moment_in_a_busy_project() {
+    let site = site().await;
+    let moment = now() - 30 * 60_000;
+    // 20 lines/s, 5 minutes before and after
+    let busy = |shift: i64| (0..12_000).map(move |n| (moment - 300_000 + n * 50 + shift, false, format!("line {n}")));
+    let web = FakeContainer { log: busy(0).collect(), ..FakeContainer::new("busy", "web") };
+    let db = FakeContainer { log: busy(1).collect(), ..FakeContainer::new("busy", "db") };
+    site.fake.run(web);
+    site.fake.run(db);
+    let mut snapshots = site.snapshots.clone();
+    snapshots.wait_for(|s| s.projects.iter().any(|p| p.key == "busy" && p.containers.len() == 2)).await.unwrap();
+
+    let found = site.json(&format!("/api/projects/busy/logs?around={moment}")).await;
+    let times: Vec<i64> = found["lines"].as_array().unwrap().iter().map(|line| line["at"].as_i64().unwrap()).collect();
+    let before = times.iter().filter(|at| **at < moment).count();
+    assert_eq!((before, times.len() - before, &found["more"]), (500, 500, &json!(true)));
+    assert!(times[0] > moment - 14_000 && times[999] < moment + 14_000 && times.is_sorted());
+
+    // the rest comes in pages
+    let next = site.json(&format!("/api/projects/busy/logs?from={}", times[999])).await;
+    assert_eq!((next["lines"].as_array().unwrap().len(), &next["more"]), (1000, &json!(true)));
+    let last = site.json(&format!("/api/projects/busy/logs?from={}", moment + 299_000)).await;
+    assert_eq!((last["lines"].as_array().unwrap().len(), &last["more"]), (40, &json!(false)));
+    // nothing older than two minutes before
+    let odd = site.json(&format!("/api/projects/{ODD_ENCODED}/logs?around={}", now())).await;
+    assert_eq!((odd["lines"].as_array().unwrap().len(), &odd["more"]), (3, &json!(false)));
+    let later = site.json(&format!("/api/projects/{ODD_ENCODED}/logs?around={}", now() + 180_000)).await;
+    assert_eq!(later["lines"].as_array().unwrap().len(), 0);
 }
 
 #[tokio::test]

@@ -4,7 +4,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Row, params};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -71,6 +71,28 @@ pub struct Store(Arc<Mutex<Connection>>);
 
 impl Store {
     pub fn open(dir: &Path) -> Result<Self> {
+        match Self::open_to_write(dir) {
+            Err(error) if no_room(&error) => {
+                // todo: retry when there's space again, needs a restart for now
+                let store = Self::open_to_read(&dir.join("blups.db")).map_err(|_| error)?;
+                eprintln!("blups: the disk is full or can't be written. nothing is saved until blups starts again.");
+                Ok(store)
+            }
+            opened => opened,
+        }
+    }
+
+    /// immutable, a normal open needs space for the journal
+    fn open_to_read(path: &Path) -> Result<Self> {
+        let path = path.to_str().ok_or("the folder's name is not text")?;
+        let path = path.replace('%', "%25").replace('?', "%3f").replace('#', "%23");
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
+        let db = Connection::open_with_flags(format!("file:{path}?immutable=1"), flags)?;
+        db.query_row("SELECT count(*) FROM projects", [], |_| Ok(()))?;
+        Ok(Self(Arc::new(Mutex::new(db))))
+    }
+
+    fn open_to_write(dir: &Path) -> Result<Self> {
         DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
         let path = dir.join("blups.db");
         // sqlite copies this mode to its journal files
@@ -86,13 +108,17 @@ impl Store {
         if version == 0 {
             db.execute_batch(SCHEMA)?;
         }
-        // incidents still open from the last run. use the last saved minute as the end
-        db.execute(
+        Ok(Self(Arc::new(Mutex::new(db))))
+    }
+
+    /// incidents still open from the last run. use the last saved minute as the end
+    pub fn end_left_open(&self) -> Result<()> {
+        self.db().execute(
             "UPDATE incidents SET end = max(start, coalesce(
                 (SELECT max(at) FROM minutes WHERE minutes.project = incidents.project), 0)) WHERE end IS NULL",
             [],
         )?;
-        Ok(Self(Arc::new(Mutex::new(db))))
+        Ok(())
     }
 
     fn db(&self) -> MutexGuard<'_, Connection> {
@@ -251,6 +277,10 @@ impl Store {
         rows.next()?.map(incident).transpose()
     }
 
+    pub fn last_incident(&self) -> Result<i64> {
+        Ok(self.db().query_row("SELECT coalesce(max(id), 0) FROM incidents", [], |row| row.get(0))?)
+    }
+
     pub fn projects_with_incidents(&self) -> Result<Vec<String>> {
         self.names("SELECT DISTINCT project FROM incidents ORDER BY project")
     }
@@ -333,6 +363,12 @@ CREATE TABLE secrets (name TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE sessions (hash BLOB PRIMARY KEY, created INTEGER NOT NULL) WITHOUT ROWID;
 PRAGMA user_version = 1;
 COMMIT;";
+
+fn no_room(error: &StoreError) -> bool {
+    use ErrorCode::{CannotOpen, DiskFull, ReadOnly, SystemIoFailure};
+    let code = error.downcast_ref::<rusqlite::Error>().and_then(rusqlite::Error::sqlite_error_code);
+    matches!(code, Some(CannotOpen | DiskFull | ReadOnly | SystemIoFailure))
+}
 
 fn incident(row: &Row) -> Result<Incident> {
     Ok(Incident {
@@ -434,6 +470,9 @@ mod tests {
         store.add_minute(&incident(1, 1).project, &minute(NOW + 60_000, None)).unwrap();
         drop(store);
         let store = Store::open(&dir.path().join("data")).unwrap();
+        // no cleanup in open, `blups reset-password` runs next to a live blups
+        assert_eq!(store.incident(NOW).unwrap().unwrap().end, None);
+        store.end_left_open().unwrap();
         assert_eq!(store.incident(NOW).unwrap().unwrap().end, Some(NOW + 60_000));
     }
 

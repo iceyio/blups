@@ -26,7 +26,7 @@ const API: (u32, u32) = (1, 44);
 /// `{"type":["container"],"event":[...]}`. leaves out `exec_*`, those contain full command lines (and passwords)
 const EVENT_FILTER: &str = "%7B%22type%22%3A%5B%22container%22%5D%2C%22event%22%3A%5B\
     %22create%22%2C%22start%22%2C%22die%22%2C%22kill%22%2C%22oom%22%2C%22stop%22%2C%22destroy%22%2C\
-    %22pause%22%2C%22unpause%22%2C%22rename%22%2C%22health_status%22%5D%7D";
+    %22pause%22%2C%22unpause%22%2C%22rename%22%2C%22update%22%2C%22health_status%22%5D%7D";
 
 pub enum Path<'a> {
     Ping,
@@ -49,6 +49,7 @@ pub struct LogQuery {
 #[derive(Debug)]
 pub enum DockerError {
     Unreachable(String),
+    TimedOut,
     Status(u16),
     Bad(String),
 }
@@ -57,6 +58,7 @@ impl fmt::Display for DockerError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Self::Unreachable(why) => write!(f, "can't reach docker: {why}"),
+            Self::TimedOut => write!(f, "can't reach docker: no answer in {} seconds", TIMEOUT.as_secs()),
             Self::Status(code) => write!(f, "docker answered {code}"),
             Self::Bad(why) => write!(f, "docker sent something unexpected: {why}"),
         }
@@ -119,7 +121,15 @@ impl Docker {
                 _ => match self.json::<Inspected>(Path::Inspect(&item.id)).await {
                     Ok(raw) => raw.into(),
                     Err(DockerError::Status(404)) => continue,
-                    Err(error) => return Err(error),
+                    Err(error @ DockerError::Unreachable(_)) => return Err(error),
+                    // docker can hang on one container, don't lose the others
+                    Err(_) => match self.inspected.lock().unwrap().get(&item.id).cloned() {
+                        Some(before) => {
+                            kept.insert(item.id, before);
+                            continue;
+                        }
+                        None => continue,
+                    },
                 },
             };
             kept.insert(item.id, (entry, container));
@@ -128,6 +138,11 @@ impl Docker {
         containers.sort_by(|a, b| a.name.cmp(&b.name));
         *self.inspected.lock().unwrap() = kept;
         Ok(containers)
+    }
+
+    /// for changes the list entry doesn't show
+    pub fn forget(&self, id: &str) {
+        self.inspected.lock().unwrap().remove(id);
     }
 
     pub async fn stats(&self, id: &str) -> Result<RawStats, DockerError> {
@@ -160,7 +175,7 @@ impl Docker {
             let body = self.get(uri).await?.into_body();
             Ok(body.collect().await.map_err(unreachable)?.to_bytes())
         };
-        tokio::time::timeout(TIMEOUT, read).await.map_err(unreachable)?
+        tokio::time::timeout(TIMEOUT, read).await.map_err(|_| DockerError::TimedOut)?
     }
 
     async fn streamed(

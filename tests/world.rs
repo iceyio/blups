@@ -24,6 +24,7 @@ fn container(id: &str, project: &str) -> Container {
         health: Health::None,
         mem_limit: None,
         tty: false,
+        attach_stdin: false,
         auto_remove: false,
         stop_signal: None,
         log_driver: "json-file".into(),
@@ -51,7 +52,7 @@ struct Sim {
 impl Sim {
     /// connected, with an empty store
     fn with(containers: &[Container]) -> Self {
-        let mut sim = Self { world: World::new(), now: T, effects: vec![] };
+        let mut sim = Self { world: World::new(0), now: T, effects: vec![] };
         sim.send(Input::DockerUp(true));
         sim.list(containers);
         sim
@@ -678,4 +679,50 @@ fn a_new_url_starts_over() {
     sim.check("gitea", Some(5), 200, false);
     sim.send(Input::Settings { project: "gitea".into(), settings });
     assert_eq!(sim.project("gitea").speed.state, SpeedState::Learning);
+}
+
+#[test]
+fn a_url_that_vanishes_for_a_moment_is_not_a_new_one() {
+    let forgets = |sim: &Sim| sim.effects.iter().filter(|e| matches!(e, Effect::ForgetSpeed(_))).count();
+    let mut sim = Sim::with(&[gitea(), container("db", "gitea")]);
+    sim.learn("gitea", 90);
+    // `docker compose down` goes one by one
+    sim.list(&[container("db", "gitea")]);
+    assert_eq!((sim.project("gitea").speed.state, forgets(&sim)), (SpeedState::NoUrl, 0));
+    sim.list(&[gitea(), container("db", "gitea")]);
+    sim.check("gitea", Some(95), 200, false);
+    let speed = sim.project("gitea").speed;
+    assert_eq!((speed.state, speed.usual, forgets(&sim)), (SpeedState::Fine, Some(90), 0));
+    // saving the current url isn't a change
+    let mut settings = Settings { url: Some("http://gitea".into()), ..Default::default() };
+    sim.send(Input::Settings { project: "gitea".into(), settings: settings.clone() });
+    assert_eq!((sim.project("gitea").speed.usual, forgets(&sim)), (Some(90), 0));
+    settings.url = Some("http://other".into());
+    sim.send(Input::Settings { project: "gitea".into(), settings });
+    assert_eq!((sim.project("gitea").speed.usual, forgets(&sim)), (None, 1));
+}
+
+#[test]
+fn a_replacement_may_have_a_new_time_in_its_name() {
+    // coolify puts the deploy time in both names
+    let deployed =
+        |id: &str, stamp: &str| labelled(id, "gitea", "com.docker.compose.service", &format!("k8s0o4c-{stamp}"));
+    let mut sim = Sim::with(&[deployed("a", "20261227T101500")]);
+    sim.event("a", Action::Die { exit_code: 1 });
+    assert_eq!(sim.project("gitea").face, Face::FellOver);
+    sim.event("a", Action::Destroy);
+    sim.list(&[Container { started: Some(sim.now), ..deployed("b", "20261228T093000") }]);
+    sim.wait(61 * SECOND);
+    assert_eq!(sim.project("gitea").problems, []);
+}
+
+#[test]
+fn a_new_incident_never_takes_the_id_of_a_saved_one() {
+    let mut sim = Sim::with(&[container("a", "gitea")]);
+    sim.world = World::new(T + 5 * MINUTE);
+    sim.send(Input::Host(Host::default()));
+    sim.list(&[container("a", "gitea")]);
+    sim.send(Input::Settings { project: "gitea".into(), settings: Settings::default() });
+    sim.event("a", Action::Die { exit_code: 1 });
+    assert_eq!(sim.saves().last().unwrap().id, T + 5 * MINUTE + 1);
 }

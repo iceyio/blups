@@ -17,6 +17,8 @@ pub struct Container {
     pub health: Health,
     pub mem_limit: Option<u64>,
     pub tty: bool,
+    /// `docker run -i`
+    pub attach_stdin: bool,
     pub auto_remove: bool,
     pub stop_signal: Option<String>,
     pub log_driver: String,
@@ -67,6 +69,7 @@ pub enum Action {
     Pause,
     Unpause,
     Rename,
+    Update,
     Health(Health),
     Other,
 }
@@ -170,6 +173,8 @@ struct LogConfig {
 struct InspectedConfig {
     #[serde(default)]
     tty: bool,
+    #[serde(default)]
+    attach_stdin: bool,
     stop_signal: Option<String>,
     labels: Option<BTreeMap<String, String>>,
 }
@@ -188,6 +193,7 @@ impl From<Inspected> for Container {
             health: raw.state.health.map_or(Health::None, |h| h.status),
             mem_limit: (raw.host_config.memory > 0).then_some(raw.host_config.memory),
             tty: raw.config.tty,
+            attach_stdin: raw.config.attach_stdin,
             auto_remove: raw.host_config.auto_remove,
             stop_signal: raw.config.stop_signal,
             log_driver: raw.host_config.log_config.driver,
@@ -241,6 +247,7 @@ impl DockerEvent {
             "pause" => Action::Pause,
             "unpause" => Action::Unpause,
             "rename" => Action::Rename,
+            "update" => Action::Update,
             "health_status: starting" => Action::Health(Health::Starting),
             "health_status: healthy" => Action::Health(Health::Healthy),
             "health_status: unhealthy" => Action::Health(Health::Unhealthy),

@@ -89,7 +89,7 @@ async fn paths_are_exact() {
     call_everything(&Docker::new(socket.endpoint.clone())).await;
     let events = "/v1.44/events?filters=%7B%22type%22%3A%5B%22container%22%5D%2C%22event%22%3A%5B\
         %22create%22%2C%22start%22%2C%22die%22%2C%22kill%22%2C%22oom%22%2C%22stop%22%2C%22destroy%22%2C\
-        %22pause%22%2C%22unpause%22%2C%22rename%22%2C%22health_status%22%5D%7D&since=1.500000000";
+        %22pause%22%2C%22unpause%22%2C%22rename%22%2C%22update%22%2C%22health_status%22%5D%7D&since=1.500000000";
     assert_eq!(
         socket.paths(),
         [
@@ -115,7 +115,7 @@ async fn ids_cannot_escape_the_path() {
     }
     assert!(socket.requests().is_empty());
     // bad ids come in through the list
-    assert!(matches!(docker.list().await, Err(DockerError::Bad(_))));
+    assert!(docker.list().await.unwrap().is_empty());
     assert_eq!(socket.paths(), ["/version", "/v1.44/containers/json?all=true"]);
 }
 
@@ -202,4 +202,30 @@ fn recorded_events_are_understood() {
         files += 1;
     }
     assert!(files >= 10);
+}
+
+#[tokio::test]
+async fn one_container_that_cannot_be_read_does_not_hide_the_others() {
+    let two = r#"[{"Id":"abc123","Names":["/gitea-web-1"],"State":"exited","Status":"Exited"},
+        {"Id":"stuck","Names":["/stuck"],"State":"removing","Status":"Removal In Progress"}]"#;
+    let routes =
+        vec![version(VERSION), inspected(), ("/stuck/json", 500, "{}".into()), ("/containers/json", 200, two.into())];
+    let fake = FakeSocket::start(routes);
+    let names: Vec<_> = Docker::new(fake.endpoint.clone()).list().await.unwrap().into_iter().map(|c| c.name).collect();
+    assert_eq!(names, ["gitea-web-1"]);
+}
+
+#[tokio::test]
+async fn a_changed_container_is_inspected_again() {
+    let fake = FakeSocket::start(vec![version(VERSION), inspected(), listed("abc123", "Up 2 weeks")]);
+    let docker = Docker::new(fake.endpoint.clone());
+    let inspects = async || {
+        docker.list().await.unwrap();
+        fake.paths().iter().filter(|path| path.ends_with("/abc123/json")).count()
+    };
+    assert_eq!([inspects().await, inspects().await], [1, 1]);
+    docker.forget("abc123");
+    assert_eq!(inspects().await, 2);
+    let update = br#"{"Type":"container","Action":"update","Actor":{"ID":"abc123","Attributes":{}},"timeNano":1}"#;
+    assert_eq!(DockerEvent::parse(update).unwrap().action, Action::Update);
 }
