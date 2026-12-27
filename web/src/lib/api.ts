@@ -56,7 +56,8 @@ export type Snapshot = {
 export type Minute = { at: number; mem: number; cpu: number; ms: number | null; slow: boolean }
 export type History = Record<string, Minute[]>
 export type LogLine = { at: number; container: string; err: boolean; text: string; cut: boolean }
-export type Logs = { lines: LogLine[]; unreadable: { container: string; driver: string }[] }
+// `more`: there are newer lines
+export type Logs = { lines: LogLine[]; unreadable: { container: string; driver: string }[]; more: boolean }
 
 export type Incident = {
   id: number
@@ -114,7 +115,7 @@ export const api = {
   login: (password: string) => ask<{ state: Session }>('POST', '/login', { password }),
   logout: () => ask<void>('POST', '/logout'),
   history: () => ask<History>('GET', '/history'),
-  logs: (key: string, range: { from?: number; before?: number } = {}) => {
+  logs: (key: string, range: { around?: number; from?: number; before?: number } = {}) => {
     const query = Object.entries(range).map(([name, value]) => `${name}=${value}`)
     return ask<Logs>('GET', `${of(key)}/logs${query.length ? `?${query.join('&')}` : ''}`)
   },

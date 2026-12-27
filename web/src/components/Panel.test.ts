@@ -42,7 +42,7 @@ test('logs open at the trouble', async () => {
   const gitea = project('gitea', 5e8, { marker: START, problems: [{ kind: 'slow' }] })
   open(gitea, {
     'GET /api/projects/gitea/incidents': [incident()],
-    [`GET /api/projects/gitea/logs?from=${START - 120_000}`]: { lines: [line(START - 1, 'before'), line(START + 1, 'after')], unreadable: [] },
+    [`GET /api/projects/gitea/logs?around=${START}`]: { lines: [line(START - 1, 'before'), line(START + 1, 'after')], unreadable: [] },
   })
   await screen.findByText('14:02, this is where it got slow')
   await screen.findByText('after')
@@ -52,7 +52,7 @@ test('a crashed container that is gone shows its saved lines', async () => {
   const bot = project('gitea', 0, { presence: 'fallen', face: 'fellOver', marker: START, problems: [{ kind: 'fellOver', container: 'gitea-web-1' }], containers: [] })
   const crash = incident({ kind: 'crash', container: 'gitea-web-1', exitCode: 1 })
   open(bot, {
-    [`GET /api/projects/gitea/logs?from=${START - 120_000}`]: none,
+    [`GET /api/projects/gitea/logs?around=${START}`]: none,
     'GET /api/projects/gitea/incidents': [crash],
     'GET /api/incidents/7': { ...crash, lines: [line(START, 'last words')] },
   })

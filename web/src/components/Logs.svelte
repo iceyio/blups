@@ -15,7 +15,8 @@
   let { of, marker, saved, onempty }: Props = $props()
 
   const MOST = 5000
-  const BEFORE_MARKER = 2 * 60_000
+  // ms, busy projects send a lot of messages
+  const DRAW_EVERY = 200
   const EVERYTHING = ''
 
   type Row = LogLine & { id: number }
@@ -26,13 +27,17 @@
   let error = $state('')
   let busy = $state(true)
   let only = $state(EVERYTHING)
-  // list is full, there are newer lines
+  // there are newer lines we haven't loaded, so don't append live ones
   let paused = $state(false)
   let olderLeft = $state(false)
 
   let ids = 0
   let atEnd = true
-  let loadingOlder = false
+  // last scroll position we set ourselves
+  let placed = -1
+  let loading = false
+  let waiting: LogLine[] = []
+  let resting: ReturnType<typeof setTimeout> | undefined
   let socket: WebSocket | undefined
   let timer: ReturnType<typeof setTimeout> | undefined
   let closed = false
@@ -65,10 +70,10 @@
     error = ''
     paused = false
     try {
-      const from = marker && !atEndWanted ? { from: marker.at - BEFORE_MARKER } : {}
-      const found = await api.logs(of, from)
+      const found = await api.logs(of, marker && !atEndWanted ? { around: marker.at } : {})
       if (closed) return
       lines = numbered(found.lines)
+      paused = found.more
       unreadable = found.unreadable
       olderLeft = lines.length > 0
     } catch (failed) {
@@ -78,7 +83,7 @@
       busy = false
     }
     if (!lines.length && !unreadable.length) onempty?.()
-    follow()
+    if (!paused) follow()
     await tick()
     if (closed) return
     if (!atEndWanted) toMarker()
@@ -93,7 +98,9 @@
     list.scrollTop = Math.max(0, mark.offsetTop - list.clientHeight / 3)
     // the panel can be shorter than the list
     mark.scrollIntoView({ block: 'nearest' })
-    atEnd = isAtEnd()
+    // new lines would scroll it away
+    atEnd = false
+    placed = list.scrollTop
   }
 
   const isAtEnd = () => list.scrollTop + list.clientHeight >= list.scrollHeight - 20
@@ -101,6 +108,7 @@
   function follow() {
     clearTimeout(timer)
     socket?.close()
+    waiting = []
     const from = lines.at(-1)?.at
     const mine = socketTo(`/projects/${encodeURIComponent(of)}/logs/live${from === undefined ? '' : `?from=${from}`}`)
     socket = mine
@@ -112,33 +120,38 @@
     })
   }
 
-  async function take(some: LogLine[]) {
-    const added = fresh(some)
+  function take(some: LogLine[]) {
+    waiting = [...waiting, ...some].slice(-MOST - 1)
+    if (!resting) draw()
+  }
+
+  async function draw() {
+    resting = waiting.length ? setTimeout(draw, DRAW_EVERY) : undefined
+    const added = fresh(waiting)
+    waiting = []
     if (!added.length || paused) return
     const all = [...lines, ...added].sort((a, b) => a.at - b.at)
-    if (all.length > MOST && !atEnd) {
-      paused = true
-      socket?.close()
-      return
-    }
+    if (all.length > MOST && !atEnd) return pause()
     lines = all.slice(-MOST)
     await tick()
     if (atEnd && !closed) toEnd()
   }
 
+  function pause() {
+    paused = true
+    socket?.close()
+  }
+
   async function older() {
-    if (loadingOlder || !olderLeft || !lines.length) return
-    loadingOlder = true
+    if (loading || !olderLeft || !lines.length) return
+    loading = true
     try {
       const added = fresh((await api.logs(of, { before: lines[0].at + 1 })).lines)
       if (closed) return
       olderLeft = added.length > 0
       const height = list.scrollHeight
       const all = [...added, ...lines]
-      if (all.length > MOST) {
-        paused = true
-        socket?.close()
-      }
+      if (all.length > MOST) pause()
       lines = all.slice(0, MOST)
       await tick()
       if (closed) return
@@ -146,13 +159,51 @@
     } catch {
       // retries on the next scroll
     } finally {
-      loadingOlder = false
+      loading = false
+    }
+  }
+
+  async function newer() {
+    const last = lines.at(-1)
+    if (loading || !paused || !last) return
+    loading = true
+    try {
+      let found = await api.logs(of, { from: last.at })
+      let added = fresh(found.lines)
+      if (!added.length && found.more) {
+        // more lines in 1ms than one response holds
+        found = await api.logs(of, { from: last.at + 1 })
+        added = fresh(found.lines)
+      }
+      // user may have jumped to the end by now
+      if (closed || last !== lines.at(-1)) return
+      const { scrollTop, scrollHeight } = list
+      const kept = lines.slice(Math.max(0, lines.length + added.length - MOST))
+      if (kept.length < lines.length) {
+        olderLeft = true
+        lines = kept
+        await tick()
+        if (closed) return
+        list.scrollTop = scrollTop - (scrollHeight - list.scrollHeight)
+      }
+      lines = [...kept, ...added]
+      paused = found.more
+      atEnd = false
+      if (!paused) follow()
+    } catch {
+      // retries on the next scroll
+    } finally {
+      loading = false
     }
   }
 
   function scrolled() {
+    const own = list.scrollTop === placed
+    placed = -1
+    if (own) return
     atEnd = isAtEnd()
     if (list.scrollTop < 40) older()
+    else if (atEnd) newer()
   }
 
   function newest() {
@@ -171,6 +222,7 @@
     return () => {
       closed = true
       clearTimeout(timer)
+      clearTimeout(resting)
       socket?.close()
     }
   })
@@ -197,6 +249,7 @@
         </label>
       {/if}
       {#if olderLeft && !saved}<button class="link" onclick={older}>older lines</button>{/if}
+      {#if paused}<button class="link" onclick={newer}>newer lines</button>{/if}
       {#if paused}<button class="link" onclick={newest}>show the newest</button>{/if}
     </div>
   {/if}
