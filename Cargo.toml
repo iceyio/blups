@@ -8,21 +8,33 @@ description = "Your VPS as a jar of jellies, one per Docker project."
 repository = "https://github.com/iceyio/blups"
 
 [dependencies]
+argon2 = "0.6.0"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
 bytes = "1.12.2"
 ciborium = "0.2.2"
 futures-util = "0.3.34"
+getrandom = "0.4.4"
 http-body-util = "0.1.5"
 hyper = { version = "1.13.1", features = ["client", "http1"] }
 hyper-util = { version = "0.1.22", default-features = false, features = ["tokio"] }
 jiff = { version = "1.1.1", default-features = false, features = ["std"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
+rust-embed = "8.14.0"
 rustix = { version = "1.1.7", default-features = false, features = ["std", "fs"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-tokio = { version = "1.55.0", features = ["net", "time", "macros", "rt-multi-thread", "sync", "rt"] }
+sha2 = "0.11.3"
+tokio = { version = "1.55.0", features = ["net", "time", "macros", "rt-multi-thread", "sync", "rt", "signal"] }
 
 [dev-dependencies]
 axum = "0.8"
+reqwest = { version = "0.13.5", default-features = false, features = ["json"] }
 tempfile = "3.27.0"
 tokio = { version = "1.55.0", features = ["io-util", "signal", "test-util"] }
+tokio-tungstenite = "0.29.0"
+
+# logins in tests take ~1s without this
+[profile.dev.package]
+argon2.opt-level = 3
+blake2.opt-level = 3

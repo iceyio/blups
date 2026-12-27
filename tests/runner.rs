@@ -34,7 +34,8 @@ async fn setup_with(containers: Vec<FakeContainer>, prepare: impl FnOnce(&std::p
     let dir = tempfile::tempdir().unwrap();
     let endpoint = Endpoint::Unix(dir.path().join("docker.sock"));
     let fake = FakeDocker::start(&dir.path().join("docker.sock"), containers);
-    let config = Config { docker: endpoint.clone(), data: dir.path().join("data"), proc: "/proc".into() };
+    let config =
+        Config { docker: endpoint.clone(), data: dir.path().join("data"), proc: "/proc".into(), listen: String::new() };
     let store = Store::open(&config.data).unwrap();
     prepare(&config.data.join("blups.db"));
     let handle = start(config, Docker::new(endpoint), store.clone()).await;

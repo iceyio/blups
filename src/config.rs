@@ -11,6 +11,7 @@ pub struct Config {
     pub data: PathBuf,
     /// only the fake docker changes this
     pub proc: PathBuf,
+    pub listen: String,
 }
 
 impl Config {
@@ -20,7 +21,12 @@ impl Config {
             _ => Endpoint::Unix("/var/run/docker.sock".into()),
         };
         let path = |name, default: &str| std::env::var_os(name).unwrap_or(default.into()).into();
-        Ok(Self { docker, data: path("BLUPS_DATA", "./data"), proc: path("BLUPS_PROC", "/proc") })
+        Ok(Self {
+            docker,
+            data: path("BLUPS_DATA", "./data"),
+            proc: path("BLUPS_PROC", "/proc"),
+            listen: std::env::var("BLUPS_LISTEN").unwrap_or("127.0.0.1:7700".into()),
+        })
     }
 }
 

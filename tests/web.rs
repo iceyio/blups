@@ -1,0 +1,378 @@
+#[path = "../examples/fake-docker/docker.rs"]
+mod fake;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use blups::auth::Auth;
+use blups::config::{Config, Endpoint};
+use blups::docker::Docker;
+use blups::now;
+use blups::runner::start;
+use blups::store::{Incident, Kind, Store};
+use blups::web::router;
+use ciborium::Value as Cbor;
+use fake::{FakeContainer, FakeDocker};
+use futures_util::StreamExt;
+use reqwest::{Client, Method, RequestBuilder, Response};
+use serde_json::{Value, json};
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+const ODD: &str = "my forum/über 🫙";
+const ODD_ENCODED: &str = "my%20forum%2F%C3%BCber%20%F0%9F%AB%99";
+const PASSWORD: &str = "correct horse";
+
+struct Site {
+    host: String,
+    client: Client,
+    auth: Arc<Auth>,
+    store: Store,
+    fake: Arc<FakeDocker>,
+    cookie: Option<String>,
+    _dir: tempfile::TempDir,
+}
+
+async fn fresh() -> Site {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("docker.sock");
+    let log = (1..=3).map(|n| (now() - 10_000 + n, false, format!("line {n}"))).collect();
+    let fake = FakeDocker::start(&socket, vec![FakeContainer { log, ..FakeContainer::new(ODD, "web") }]);
+    let config = Config {
+        docker: Endpoint::Unix(socket.clone()),
+        data: dir.path().join("data"),
+        proc: "/proc".into(),
+        listen: String::new(),
+    };
+    let store = Store::open(&config.data).unwrap();
+    let handle = start(config, Docker::new(Endpoint::Unix(socket)), store.clone()).await;
+    handle.snapshots.clone().wait_for(|s| !s.projects.is_empty()).await.unwrap();
+    let auth = Arc::new(Auth::new(store.clone()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = listener.local_addr().unwrap().to_string();
+    let app = router(handle, auth.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    Site { host, client: Client::new(), auth, store, fake, cookie: None, _dir: dir }
+}
+
+async fn site() -> Site {
+    let mut site = fresh().await;
+    let code = site.auth.new_code().unwrap();
+    let answer = site.post("/api/setup", json!({"code": code, "password": PASSWORD})).await;
+    assert_eq!(answer.status(), 200);
+    site.cookie = Some(cookie(&answer));
+    site
+}
+
+fn cookie(answer: &Response) -> String {
+    answer.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap().into()
+}
+
+impl Site {
+    fn ask(&self, method: Method, path: &str) -> RequestBuilder {
+        let mut request = self.client.request(method.clone(), format!("http://{}{path}", self.host));
+        if method != Method::GET {
+            request = request.header("Origin", format!("http://{}", self.host));
+        }
+        match &self.cookie {
+            Some(cookie) => request.header("Cookie", cookie),
+            None => request,
+        }
+    }
+
+    async fn get(&self, path: &str) -> Response {
+        self.ask(Method::GET, path).send().await.unwrap()
+    }
+
+    async fn json(&self, path: &str) -> Value {
+        let answer = self.get(path).await;
+        assert_eq!(answer.status(), 200, "{path}");
+        answer.json().await.unwrap()
+    }
+
+    async fn post(&self, path: &str, body: Value) -> Response {
+        self.ask(Method::POST, path).json(&body).send().await.unwrap()
+    }
+
+    async fn login(&self, password: &str) -> Response {
+        self.post("/api/login", json!({"password": password})).await
+    }
+
+    async fn socket(&self, path: &str, origin: Option<&str>) -> Result<impl AsyncFnMut() -> Cbor + use<>, u16> {
+        let mut request = format!("ws://{}{path}", self.host).into_client_request().unwrap();
+        if let Some(cookie) = &self.cookie {
+            request.headers_mut().insert("Cookie", cookie.parse().unwrap());
+        }
+        if let Some(origin) = origin {
+            request.headers_mut().insert("Origin", origin.parse().unwrap());
+        }
+        let mut socket = match connect_async(request).await {
+            Ok((socket, _)) => socket,
+            Err(tokio_tungstenite::tungstenite::Error::Http(answer)) => return Err(answer.status().as_u16()),
+            Err(error) => panic!("{error}"),
+        };
+        Ok(async move || {
+            loop {
+                let message = tokio::time::timeout(Duration::from_secs(10), socket.next()).await.expect("a message");
+                let message = message.expect("still open").unwrap();
+                if message.is_binary() {
+                    return ciborium::from_reader(message.into_data().as_ref()).unwrap();
+                }
+            }
+        })
+    }
+}
+
+fn field<'a>(value: &'a Cbor, name: &str) -> &'a Cbor {
+    let found = value.as_map().unwrap().iter().find(|(key, _)| key.as_text() == Some(name));
+    &found.unwrap_or_else(|| panic!("no {name} in {value:?}")).1
+}
+
+#[tokio::test]
+async fn everything_needs_a_session() {
+    let site = fresh().await;
+    let project = format!("/api/projects/{ODD_ENCODED}");
+    for (method, path) in [
+        (Method::POST, "/api/logout".to_string()),
+        (Method::GET, "/api/live".into()),
+        (Method::GET, "/api/history".into()),
+        (Method::GET, format!("{project}/logs")),
+        (Method::GET, format!("{project}/logs/live")),
+        (Method::GET, format!("{project}/incidents")),
+        (Method::GET, "/api/incidents/1".into()),
+        (Method::PATCH, project.clone()),
+        (Method::POST, format!("{project}/dismiss")),
+        (Method::GET, "/api/elsewhere".into()),
+        (Method::GET, "/api/nothing-here".into()),
+    ] {
+        let answer = site.ask(method, &path).send().await.unwrap();
+        assert_eq!(answer.status(), 401, "{path}");
+    }
+    let own = format!("http://{}", site.host);
+    for path in ["/api/live", &format!("{project}/logs/live")] {
+        assert_eq!(site.socket(path, Some(&own)).await.err(), Some(401), "{path}");
+    }
+    let forged = Site { cookie: Some("blups=0000".into()), ..site };
+    assert_eq!(forged.get("/api/history").await.status(), 401);
+}
+
+#[tokio::test]
+async fn setup_needs_the_code() {
+    let site = fresh().await;
+    let code = site.auth.new_code().unwrap();
+    assert_eq!(code.len(), 8);
+    assert_eq!(site.json("/api/session").await, json!({"state": "setup"}));
+    let setup = |code: &str, password: &str| site.post("/api/setup", json!({"code": code, "password": password}));
+    assert_eq!(setup("WRONG234", PASSWORD).await.status(), 403);
+    assert_eq!(setup(&code, "too short").await.status(), 400);
+    assert_eq!(setup(&format!(" {} ", code.to_lowercase()), "ten chars!").await.status(), 200);
+    assert_eq!(setup(&code, PASSWORD).await.status(), 409);
+    assert_eq!(site.json("/api/session").await, json!({"state": "login"}));
+}
+
+#[tokio::test]
+async fn login_and_logout() {
+    let mut site = site().await;
+    assert_eq!(site.json("/api/session").await, json!({"state": "ok"}));
+    assert_eq!(site.post("/api/logout", json!({})).await.status(), 204);
+    assert_eq!(site.get("/api/history").await.status(), 401);
+    assert_eq!(site.login("wrong password").await.status(), 401);
+    let answer = site.login(PASSWORD).await;
+    assert_eq!(answer.status(), 200);
+    site.cookie = Some(cookie(&answer));
+    assert_eq!(site.get("/api/history").await.status(), 200);
+}
+
+#[tokio::test]
+async fn a_reset_ends_sessions_and_asks_for_a_new_code() {
+    let site = site().await;
+    // `blups reset-password` is a separate process
+    let code = Auth::new(site.store.clone()).reset().unwrap();
+    assert_eq!(site.get("/api/history").await.status(), 401);
+    assert_eq!(site.json("/api/session").await, json!({"state": "setup"}));
+    let answer = site.post("/api/setup", json!({"code": code, "password": "another password"})).await;
+    assert_eq!(answer.status(), 200);
+    assert_eq!(site.login(PASSWORD).await.status(), 401);
+}
+
+#[tokio::test]
+async fn cookie_flags() {
+    let site = site().await;
+    let plain = site.login(PASSWORD).await.headers()["set-cookie"].to_str().unwrap().to_string();
+    for part in ["HttpOnly", "SameSite=Strict", "Path=/", "Max-Age=2592000"] {
+        assert!(plain.split("; ").any(|p| p == part), "{part} in {plain}");
+    }
+    assert!(!plain.contains("Secure"));
+    let request = site.ask(Method::POST, "/api/login").header("X-Forwarded-Proto", "https");
+    let secure = request.json(&json!({"password": PASSWORD})).send().await.unwrap();
+    assert!(secure.headers()["set-cookie"].to_str().unwrap().split("; ").any(|p| p == "Secure"));
+}
+
+#[tokio::test]
+async fn other_origins_are_refused() {
+    let site = site().await;
+    let post = |path: &str, origin: Option<&str>| {
+        let request =
+            site.client.post(format!("http://{}{path}", site.host)).header("Cookie", site.cookie.as_ref().unwrap());
+        let request = request.json(&json!({"password": PASSWORD}));
+        match origin {
+            Some(origin) => request.header("Origin", origin),
+            None => request,
+        }
+        .send()
+    };
+    let near = format!("http://{}.evil.com", site.host);
+    for origin in [None, Some("http://evil.com"), Some("null"), Some(near.as_str())] {
+        for path in ["/api/logout", "/api/login"] {
+            assert_eq!(post(path, origin).await.unwrap().status(), 403, "{origin:?} {path}");
+        }
+    }
+    assert_eq!(site.socket("/api/live", Some("http://evil.com")).await.err(), Some(403));
+    // behind an https proxy only the host has to match
+    let own = format!("https://{}", site.host);
+    assert_eq!(post("/api/logout", Some(&own)).await.unwrap().status(), 204);
+}
+
+#[tokio::test]
+async fn tries_are_limited() {
+    let site = site().await; // setup was the first try
+    for _ in 0..9 {
+        assert_eq!(site.login("wrong password").await.status(), 401);
+    }
+    assert_eq!(site.login(PASSWORD).await.status(), 429);
+    assert_eq!(site.post("/api/setup", json!({"code": "x", "password": PASSWORD})).await.status(), 429);
+    assert_eq!(site.get("/api/history").await.status(), 200);
+}
+
+#[tokio::test]
+async fn odd_keys() {
+    let site = site().await;
+    let project = format!("/api/projects/{ODD_ENCODED}");
+    let incident = Incident {
+        id: 7,
+        project: ODD.into(),
+        kind: Kind::Crash,
+        start: now(),
+        end: None,
+        count: 1,
+        container: None,
+        exit_code: Some(1),
+        oom: false,
+        before: vec![],
+        lines: vec![],
+    };
+    site.store.save_incident(&incident).unwrap();
+
+    let logs = site.json(&format!("{project}/logs")).await;
+    assert_eq!((logs["lines"].as_array().unwrap().len(), &logs["lines"][0]["text"]), (3, &json!("line 1")));
+    let older = site.json(&format!("{project}/logs?before={}", logs["lines"][2]["at"])).await;
+    assert_eq!(older["lines"].as_array().unwrap().len(), 2);
+    let newer = site.json(&format!("{project}/logs?from={}", logs["lines"][1]["at"])).await;
+    assert_eq!(newer["lines"][0]["text"], "line 2");
+    let incidents = site.json(&format!("{project}/incidents")).await;
+    assert_eq!((&incidents[0]["id"], &incidents[0]["exitCode"]), (&json!(7), &json!(1)));
+    assert_eq!(site.json("/api/incidents/7").await["project"], ODD);
+    assert_eq!(site.get("/api/incidents/8").await.status(), 404);
+    assert_eq!(site.post(&format!("{project}/dismiss"), json!({})).await.status(), 204);
+
+    let mut lines = site.socket(&format!("{project}/logs/live?from=0"), None).await.unwrap();
+    let first = lines().await;
+    assert_eq!(field(&first.as_array().unwrap()[0], "text").as_text(), Some("line 1"));
+
+    let patch = async |body: Value| site.ask(Method::PATCH, &project).json(&body).send().await.unwrap();
+    assert_eq!(
+        patch(json!({"name": " Über ", "hidden": true})).await.json::<Value>().await.unwrap(),
+        json!({"check": null})
+    );
+    let elsewhere = site.json("/api/elsewhere").await;
+    assert_eq!(elsewhere, json!([{"key": ODD, "name": "Über", "hidden": true, "gone": false}]));
+}
+
+#[tokio::test]
+async fn settings_change_one_at_a_time() {
+    let site = site().await;
+    let patch = async |body: Value| {
+        let answer = site.ask(Method::PATCH, &format!("/api/projects/{ODD_ENCODED}")).json(&body).send().await.unwrap();
+        (answer.status().as_u16(), answer.json::<Value>().await.unwrap())
+    };
+    let own = async || site.store.settings(ODD).unwrap();
+    assert_eq!(patch(json!({"name": "Gitea", "color": 4})).await.0, 200);
+    let (status, body) = patch(json!({"url": "http://127.0.0.1:1/"})).await;
+    assert_eq!((status, &body["check"]["ms"], &body["check"]["guessed"]), (200, &Value::Null, &json!(false)));
+    let now = own().await;
+    assert_eq!(
+        (now.name.as_deref(), now.color, now.url.as_deref()),
+        (Some("Gitea"), Some(4), Some("http://127.0.0.1:1/"))
+    );
+    // `null` and empty both reset to the label
+    assert_eq!(patch(json!({"name": null, "url": ""})).await.0, 200);
+    let now = own().await;
+    assert_eq!((now.name, now.color, now.url), (None, Some(4), None));
+    for bad in [json!({"url": "javascript:alert(1)"}), json!({"color": 5}), json!({"name": "x".repeat(81)})] {
+        let (status, body) = patch(bad.clone()).await;
+        assert_eq!(status, 400, "{bad}");
+        assert!(body["error"].is_string());
+    }
+}
+
+#[tokio::test]
+async fn live_snapshots_and_history() {
+    let site = site().await;
+    let minute = blups::store::Minute { at: now() - 60_000, mem: 5, cpu: 1.0, ms: Some(90), slow: true };
+    site.store.add_minute(ODD, &minute).unwrap();
+    site.store.add_minute(ODD, &blups::store::Minute { at: now() - 4 * 3_600_000, ..minute }).unwrap();
+    let history = site.json("/api/history").await;
+    assert_eq!(history[ODD].as_array().unwrap().len(), 1);
+    assert_eq!((&history[ODD][0]["ms"], &history[ODD][0]["slow"]), (&json!(90), &json!(true)));
+
+    let mut next = site.socket("/api/live", Some(&format!("http://{}", site.host))).await.unwrap();
+    let first = next().await;
+    assert_eq!(field(&first, "dockerOk").as_bool(), Some(true));
+    let project = &field(&first, "projects").as_array().unwrap()[0];
+    assert_eq!(field(project, "key").as_text(), Some(ODD));
+    let id = site.fake_id(ODD);
+    site.fake.die(&id, 1);
+    let fallen = loop {
+        let snapshot = next().await;
+        let project = field(&snapshot, "projects").as_array().unwrap()[0].clone();
+        if field(&project, "presence").as_text() == Some("fallen") {
+            break project;
+        }
+    };
+    let problem = &field(&fallen, "problems").as_array().unwrap()[0];
+    assert_eq!(field(problem, "kind").as_text(), Some("fellOver"));
+}
+
+impl Site {
+    fn fake_id(&self, project: &str) -> String {
+        FakeContainer::new(project, "web").id
+    }
+}
+
+#[tokio::test]
+async fn headers() {
+    let site = site().await;
+    for path in ["/", "/api/session", "/some/page"] {
+        let answer = site.get(path).await;
+        let header = |name: &str| answer.headers().get(name).map(|v| v.to_str().unwrap().to_string());
+        assert_eq!(
+            header("content-security-policy").as_deref(),
+            Some("default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'"),
+            "{path}"
+        );
+        assert_eq!(header("x-content-type-options").as_deref(), Some("nosniff"));
+        assert_eq!(header("referrer-policy").as_deref(), Some("no-referrer"));
+        let expected = if path.starts_with("/api") { "no-store" } else { "no-cache" };
+        assert_eq!(header("cache-control").as_deref(), Some(expected), "{path}");
+    }
+}
+
+#[tokio::test]
+async fn errors_do_not_leak() {
+    let site = site().await;
+    site.fake.cut(true);
+    _ = std::fs::remove_file(site._dir.path().join("docker.sock"));
+    let answer = site.get(&format!("/api/projects/{ODD_ENCODED}/logs")).await;
+    assert_eq!(answer.status(), 502);
+    assert_eq!(answer.json::<Value>().await.unwrap(), json!({"error": "can't reach docker"}));
+}

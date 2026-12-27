@@ -1,3 +1,4 @@
+pub mod auth;
 pub mod config;
 pub mod docker;
 pub mod project;
@@ -7,6 +8,7 @@ pub mod runner;
 pub mod speed;
 pub mod store;
 pub mod tails;
+pub mod web;
 pub mod world;
 
 /// unix ms

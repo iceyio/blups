@@ -538,7 +538,7 @@ impl Handle {
             match self.lines_of(&c, from, before, limit).await {
                 Ok(lines) => logs.lines.extend(lines),
                 Err(DockerError::Status(404)) => {}
-                Err(DockerError::Status(_)) => {
+                Err(DockerError::Status(500 | 501)) => {
                     logs.unreadable.push(Unreadable { container: c.name, driver: c.log_driver });
                 }
                 Err(error) => return Err(error),
@@ -647,6 +647,14 @@ impl Handle {
 
     pub async fn dismiss(&self, project: &str) {
         self.shared.send(Input::Dismiss(project.to_string()));
+    }
+
+    pub async fn with_store<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Store) -> Result<T, StoreError> + Send + 'static,
+    ) -> Result<T, StoreError> {
+        let store = self.shared.store.clone();
+        tokio::task::spawn_blocking(move || work(&store)).await?
     }
 
     /// hidden projects and removed ones with incidents
