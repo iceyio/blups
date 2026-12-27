@@ -188,3 +188,18 @@ async fn api_version_follows_the_daemon() {
         assert!(socket.paths()[1].starts_with(expected), "{:?}", socket.paths());
     }
 }
+
+/// recorded from real docker
+#[test]
+fn recorded_events_are_understood() {
+    let mut files = 0;
+    for file in std::fs::read_dir("tests/fixtures/events").unwrap() {
+        let path = file.unwrap().path();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let events: Vec<_> = text.lines().map(|line| DockerEvent::parse(line.as_bytes()).unwrap()).collect();
+        assert!(events.iter().any(|e| matches!(e.action, Action::Die { exit_code: 0.. })), "{path:?}");
+        assert!(events.iter().all(|e| e.action != Action::Other && e.at > 1_798_000_000_000), "{path:?}");
+        files += 1;
+    }
+    assert!(files >= 10);
+}
