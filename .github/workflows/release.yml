@@ -56,10 +56,15 @@ jobs:
       - name: one image for both architectures
         run: |
           version=${GITHUB_REF_NAME#v}
-          docker buildx imagetools create -t "$IMAGE:$version" -t "$IMAGE:latest" \
+          tags=(-t "$IMAGE:$version")
+          # keep pre-releases like 0.2.0-rc.1 off `latest`
+          [[ $version == *-* ]] || tags+=(-t "$IMAGE:latest")
+          docker buildx imagetools create "${tags[@]}" \
             "$IMAGE:$version-amd64" "$IMAGE:$version-arm64"
       - name: the release, with both binaries
         run: |
           sha256sum blups-linux-*.tar.gz > sha256sums.txt
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+          kind=()
+          [[ $GITHUB_REF_NAME != *-* ]] || kind=(--prerelease)
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes "${kind[@]}" \
             blups-linux-*.tar.gz sha256sums.txt
