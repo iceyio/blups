@@ -54,7 +54,7 @@ async fn fresh() -> Site {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let host = listener.local_addr().unwrap().to_string();
     let snapshots = handle.snapshots.clone();
-    let app = router(handle, auth.clone());
+    let app = router(handle, auth.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>();
     tokio::spawn(async move { axum::serve(listener, app).await });
     Site { host, client: Client::new(), auth, store, fake, snapshots, cookie: None, _dir: dir }
 }
@@ -246,6 +246,21 @@ async fn tries_are_limited() {
     assert_eq!(site.login(PASSWORD).await.status(), 429);
     assert_eq!(site.post("/api/setup", json!({"code": "x", "password": PASSWORD})).await.status(), 429);
     assert_eq!(site.get("/api/history").await.status(), 200);
+}
+
+#[tokio::test]
+async fn a_stranger_who_keeps_trying_does_not_lock_the_owner_out() {
+    let site = site().await;
+    let from = async |chain: &str, password: &str| {
+        let request = site.ask(Method::POST, "/api/login").header("X-Forwarded-For", chain);
+        request.json(&json!({"password": password})).send().await.unwrap().status().as_u16()
+    };
+    for n in 0..10 {
+        // only the last address is trusted
+        assert_eq!(from(&format!("192.0.2.{n}, 203.0.113.9"), "wrong password").await, 401);
+    }
+    assert_eq!(from("203.0.113.9", PASSWORD).await, 429);
+    assert_eq!(from("198.51.100.7", PASSWORD).await, 200);
 }
 
 #[tokio::test]

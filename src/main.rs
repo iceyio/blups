@@ -1,3 +1,4 @@
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use blups::auth::Auth;
@@ -52,8 +53,9 @@ async fn run() -> Result<()> {
     }
     let docker = Docker::new(config.docker.clone());
     let handle = runner::start(config, docker, store).await;
+    let page = web::router(handle, auth).into_make_service_with_connect_info::<SocketAddr>();
     tokio::select! {
-        ended = axum::serve(listener, web::router(handle, auth)) => ended?,
+        ended = axum::serve(listener, page) => ended?,
         _ = term.recv() => {}
         _ = int.recv() => {}
     }

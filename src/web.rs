@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{DefaultBodyLimit, Extension, Path, Query, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, Path, Query, Request, State};
 use axum::http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use axum::http::{Method, StatusCode, Uri};
 use axum::middleware::{Next, from_fn, from_fn_with_state};
@@ -84,6 +85,9 @@ impl From<Refused> for Failure {
     }
 }
 
+type Peer = ConnectInfo<SocketAddr>;
+
+/// needs `into_make_service_with_connect_info` for the rate limit
 pub fn router(handle: Handle, auth: Arc<Auth>) -> Router {
     let app = Arc::new(App { handle, auth });
     let private = Router::new()
@@ -186,8 +190,26 @@ struct Setup {
     password: String,
 }
 
-async fn setup(State(app): Shared, headers: HeaderMap, Json(body): Json<Setup>) -> Answer<Response> {
-    let token = app.auth.set_up(&body.code, &body.password).await?;
+fn visitor(peer: IpAddr, headers: &HeaderMap) -> IpAddr {
+    let peer = peer.to_canonical();
+    let near = match peer {
+        IpAddr::V4(ip) => ip.is_loopback() || ip.is_private(),
+        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local(),
+    };
+    // only trust the last entry, the client can fake the rest
+    let named = headers.get_all("X-Forwarded-For").iter().next_back().and_then(|chain| {
+        let last = chain.to_str().ok()?.rsplit(',').next()?;
+        last.trim().parse::<IpAddr>().ok()
+    });
+    match named.filter(|_| near).unwrap_or(peer).to_canonical() {
+        // same /64
+        IpAddr::V6(ip) => Ipv6Addr::from_bits(ip.to_bits() >> 64 << 64).into(),
+        v4 => v4,
+    }
+}
+
+async fn setup(State(app): Shared, peer: Peer, headers: HeaderMap, Json(body): Json<Setup>) -> Answer<Response> {
+    let token = app.auth.set_up(&body.code, &body.password, visitor(peer.0.ip(), &headers)).await?;
     Ok(with_cookie(&headers, &token, SESSION_LIFE / 1000))
 }
 
@@ -196,8 +218,8 @@ struct Login {
     password: String,
 }
 
-async fn login(State(app): Shared, headers: HeaderMap, Json(body): Json<Login>) -> Answer<Response> {
-    let token = app.auth.log_in(&body.password).await?;
+async fn login(State(app): Shared, peer: Peer, headers: HeaderMap, Json(body): Json<Login>) -> Answer<Response> {
+    let token = app.auth.log_in(&body.password, visitor(peer.0.ip(), &headers)).await?;
     Ok(with_cookie(&headers, &token, SESSION_LIFE / 1000))
 }
 
@@ -418,4 +440,32 @@ async fn page(uri: Uri) -> Response {
     // vite adds a content hash
     let keep = if path.starts_with("assets/") { "public, max-age=31536000, immutable" } else { "no-cache" };
     ([(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, keep)], file.data).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visitors() {
+        let of = |peer: &str, chains: &[&'static str]| {
+            let mut headers = HeaderMap::new();
+            for chain in chains {
+                headers.append("X-Forwarded-For", HeaderValue::from_static(chain));
+            }
+            visitor(peer.parse().unwrap(), &headers).to_string()
+        };
+        // proxy on this machine or in a docker network
+        for peer in ["127.0.0.1", "172.18.0.4", "::ffff:172.18.0.4", "::1", "fd00::4"] {
+            assert_eq!(of(peer, &["10.9.9.9, 203.0.113.9"]), "203.0.113.9", "{peer}");
+        }
+        assert_eq!(of("172.18.0.4", &["10.9.9.9", "203.0.113.9"]), "203.0.113.9");
+        // outside visitors can send whatever they want here
+        assert_eq!(of("198.51.100.7", &["203.0.113.9"]), "198.51.100.7");
+        assert_eq!(of("172.18.0.4", &[]), "172.18.0.4");
+        assert_eq!(of("172.18.0.4", &["203.0.113.9, nonsense"]), "172.18.0.4");
+        // same /64
+        assert_eq!(of("172.18.0.4", &["2001:db8:1:2:3:4:5:6"]), "2001:db8:1:2::");
+        assert_eq!(of("::ffff:198.51.100.7", &[]), "198.51.100.7");
+    }
 }

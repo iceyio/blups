@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::net::IpAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -18,7 +19,7 @@ const ALPHABET: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 
 pub struct Auth {
     store: Store,
-    tries: Mutex<VecDeque<Instant>>,
+    tries: Mutex<VecDeque<(Instant, IpAddr)>>,
     /// sessions that couldn't be saved (disk full): token hash + the password hash it belongs to
     unsaved: Mutex<Vec<([u8; 32], String)>>,
     /// 7 mb per hash, so one at a time
@@ -68,8 +69,8 @@ impl Auth {
         self.new_code()
     }
 
-    pub async fn set_up(&self, code: &str, password: &str) -> std::result::Result<String, Refused> {
-        self.count_try()?;
+    pub async fn set_up(&self, code: &str, password: &str, from: IpAddr) -> std::result::Result<String, Refused> {
+        self.count_try(from)?;
         let _alone = self.hashing.lock().await;
         if self.is_set_up()? {
             return Err(Refused::AlreadySetUp);
@@ -89,8 +90,8 @@ impl Auth {
         Ok(self.new_session()?)
     }
 
-    pub async fn log_in(&self, password: &str) -> std::result::Result<String, Refused> {
-        self.count_try()?;
+    pub async fn log_in(&self, password: &str, from: IpAddr) -> std::result::Result<String, Refused> {
+        self.count_try(from)?;
         let _alone = self.hashing.lock().await;
         let hash = self.store.secret(PASSWORD)?.ok_or(Refused::NotSetUp)?;
         let password = password.to_string();
@@ -131,16 +132,16 @@ impl Auth {
         self.store.remove_session(&token)
     }
 
-    /// shared by everyone, addresses are easy to change
-    fn count_try(&self) -> std::result::Result<(), Refused> {
+    /// per visitor, otherwise a stranger could lock the owner out
+    fn count_try(&self, from: IpAddr) -> std::result::Result<(), Refused> {
         let mut tries = self.tries.lock().unwrap();
-        while tries.front().is_some_and(|at| at.elapsed() > Duration::from_secs(60)) {
+        while tries.front().is_some_and(|(at, _)| at.elapsed() > Duration::from_secs(60)) {
             tries.pop_front();
         }
-        if tries.len() >= TRIES_PER_MINUTE {
+        if tries.iter().filter(|(_, who)| *who == from).count() >= TRIES_PER_MINUTE {
             return Err(Refused::TooManyTries);
         }
-        tries.push_back(Instant::now());
+        tries.push_back((Instant::now(), from));
         Ok(())
     }
 }
@@ -167,6 +168,8 @@ fn hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    const HOME: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+
     fn auth() -> (tempfile::TempDir, Auth) {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
@@ -177,7 +180,7 @@ mod tests {
     async fn hash_settings() {
         let (_dir, auth) = auth();
         let code = auth.new_code().unwrap();
-        auth.set_up(&code, "correct horse").await.unwrap();
+        auth.set_up(&code, "correct horse", HOME).await.unwrap();
         let hash = auth.store.secret(PASSWORD).unwrap().unwrap();
         assert!(hash.starts_with("$argon2id$v=19$m=7168,t=5,p=1$"), "{hash}");
         assert_eq!(auth.store.secret(CODE).unwrap(), None, "a code works once");
@@ -187,9 +190,9 @@ mod tests {
     async fn one_hash_at_a_time() {
         let (_dir, auth) = auth();
         let code = auth.new_code().unwrap();
-        auth.set_up(&code, "correct horse").await.unwrap();
+        auth.set_up(&code, "correct horse", HOME).await.unwrap();
         let busy = auth.hashing.lock().await;
-        let mut login = std::pin::pin!(auth.log_in("correct horse"));
+        let mut login = std::pin::pin!(auth.log_in("correct horse", HOME));
         assert!(tokio::time::timeout(std::time::Duration::from_millis(300), &mut login).await.is_err());
         drop(busy);
         assert!(login.await.is_ok());
@@ -198,17 +201,17 @@ mod tests {
     #[tokio::test]
     async fn a_login_that_cannot_be_saved_ends_with_the_password() {
         let (dir, auth) = auth();
-        auth.set_up(&auth.new_code().unwrap(), "correct horse").await.unwrap();
+        auth.set_up(&auth.new_code().unwrap(), "correct horse", HOME).await.unwrap();
         let db = rusqlite::Connection::open(dir.path().join("blups.db")).unwrap();
         db.execute_batch("DROP TABLE sessions").unwrap();
-        let token = auth.log_in("correct horse").await.unwrap();
+        let token = auth.log_in("correct horse", HOME).await.unwrap();
         assert!(auth.knows(&token) && !auth.knows("made up"));
         // reset-password runs in another process
         auth.store.set_secret(PASSWORD, None).unwrap();
         assert!(!auth.knows(&token));
 
-        auth.set_up(&auth.new_code().unwrap(), "another one").await.unwrap();
-        let token = auth.log_in("another one").await.unwrap();
+        auth.set_up(&auth.new_code().unwrap(), "another one", HOME).await.unwrap();
+        let token = auth.log_in("another one", HOME).await.unwrap();
         auth.log_out(&token).unwrap();
         assert!(!auth.knows(&token));
     }

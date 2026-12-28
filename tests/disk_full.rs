@@ -39,7 +39,7 @@ async fn it_starts_and_the_owner_can_log_in() {
     let data = dir.path().join("data");
     let store = Store::open(&data).unwrap();
     let auth = Auth::new(store.clone());
-    auth.set_up(&auth.new_code().unwrap(), "correct horse").await.unwrap();
+    auth.set_up(&auth.new_code().unwrap(), "correct horse", [127, 0, 0, 1].into()).await.unwrap();
     // left open so there's something to write on start
     let incident = Incident {
         id: 7,
