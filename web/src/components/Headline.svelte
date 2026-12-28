@@ -19,6 +19,6 @@
     <span class="text-soft">ram {ram}, cpu {Math.round(host.cpuPct)}%, disk {Math.round(host.diskPct)}%</span>
   </div>
   <div aria-live="polite">
-    <h1 class="mt-5 mb-4 text-[clamp(28px,3vw,40px)] leading-[1.1] font-semibold text-balance">{text}</h1>
+    <h1 class="mt-6 mb-6 text-[clamp(28px,3vw,40px)] leading-[1.1] font-semibold text-balance">{text}</h1>
   </div>
 </header>

@@ -25,6 +25,7 @@ const open = (shown: ProjectNow | null, routes: Record<string, unknown> = {}) =>
   const { rerender, container } = render(Panel, props)
   return { asked, routes: all, props, rerender, container, changes: () => asked.filter(({ route }) => !route.startsWith('GET')) }
 }
+const tab = (name: string | RegExp) => screen.getByRole('tab', { name })
 const button = (name: string | RegExp) => screen.getByRole('button', { name })
 
 test('facts and containers', async () => {
@@ -70,6 +71,8 @@ test('earlier trouble opens what was saved, and goes back', async () => {
     'GET /api/incidents/3': { ...old, before, lines: [line(START - 86_400_000, 'back then')] },
   })
   await screen.findByText('today')
+  await userEvent.click(await screen.findByRole('tab', { name: 'trouble 1' }))
+  expect(screen.queryByText('today')).toBeNull()
   await userEvent.click(await screen.findByRole('button', { name: '26 dec, 14:02, got slow for 12 minutes' }))
   await screen.findByText('back then')
   expect(screen.queryByText('today')).toBeNull()
@@ -78,10 +81,18 @@ test('earlier trouble opens what was saved, and goes back', async () => {
   await screen.findByText('today')
 })
 
-test('no trouble, no heading for it', async () => {
-  const { asked } = open(project('gitea', 5e8))
-  await vi.waitFor(() => expect(asked.length).toBe(2))
-  expect(screen.queryByText('earlier trouble')).toBeNull()
+test('logs, trouble and settings each have their own view', async () => {
+  open(project('gitea', 5e8), { 'GET /api/projects/gitea/logs': { lines: [line(1, 'today')], unreadable: [] } })
+  await screen.findByText('today')
+  expect(screen.queryByLabelText('name')).toBeNull()
+  tab('logs').focus()
+  await userEvent.keyboard('{ArrowRight}')
+  expect([document.activeElement, screen.getByText('no trouble so far.') !== null]).toEqual([tab('trouble'), true])
+  await userEvent.keyboard('{ArrowRight}')
+  expect(screen.getByLabelText('name')).toBeTruthy()
+  await userEvent.keyboard('{ArrowRight}')
+  await screen.findByText('today')
+  expect(screen.getAllByRole('tab').map((one) => [one.getAttribute('aria-selected'), one.tabIndex])).toEqual([['true', 0], ['false', -1], ['false', -1]])
 })
 
 test('got it', async () => {
@@ -96,7 +107,7 @@ test('got it', async () => {
 test('settings', async () => {
   const route = 'PATCH /api/projects/gitea'
   const { changes, routes, props } = open(project('gitea', 5e8), { [route]: { check: null } })
-  await userEvent.click(screen.getByText('settings'))
+  await userEvent.click(tab('settings'))
   const name = screen.getByLabelText('name')
   expect((name as HTMLInputElement).value).toBe('gitea')
   await userEvent.clear(name)
@@ -127,7 +138,7 @@ test('settings', async () => {
 
 test('a new number does not undo what is being typed', async () => {
   const { props, rerender } = open(project('gitea', 5e8))
-  await userEvent.click(screen.getByText('settings'))
+  await userEvent.click(tab('settings'))
   await userEvent.type(screen.getByLabelText('name'), ' two')
   await rerender({ ...props, project: project('gitea', 6e8) })
   expect((screen.getByLabelText('name') as HTMLInputElement).value).toBe('gitea two')
@@ -147,6 +158,8 @@ test('a removed project shows only its trouble', async () => {
   expect(screen.getByText('gone. its trouble is kept for 14 days.')).toBeTruthy()
   await userEvent.click(await screen.findByRole('button', { name: '14:02, exited with code 1' }))
   await screen.findByText('last words')
-  expect(screen.queryByText('settings')).toBeNull()
+  expect(screen.queryByRole('tab')).toBeNull()
+  await userEvent.click(button('back to its trouble'))
+  expect([screen.queryByText('last words'), !!button('14:02, exited with code 1')]).toEqual([null, true])
   expect([asked.some(({ route }) => route.includes('/logs')), FakeSocket.all.length]).toEqual([false, 0])
 })

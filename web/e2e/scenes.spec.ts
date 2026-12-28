@@ -24,7 +24,6 @@ for (const [scene, [headline, open]] of Object.entries(SCENES)) {
         await page.getByRole('button', { name: open }).first().click()
         await expect(page.getByRole('region', { name: open })).toBeVisible()
         await expect(page.getByRole('log')).toHaveAttribute('aria-busy', 'false')
-        await page.getByText('settings').click()
       }
       if (scene === 'no-memory') await expect(page.getByText('memory accounting is off on this machine')).toBeVisible()
       await settled(page)
@@ -38,6 +37,12 @@ for (const [scene, [headline, open]] of Object.entries(SCENES)) {
           expect(size[0]).toBeLessThanOrEqual(width)
           if (width === 1360) expect(size[1], 'the page itself does not scroll').toBe(860)
           await expectAccessible(page)
+          if (!open) return
+          for (const tab of ['trouble', 'settings', 'logs']) {
+            await page.getByRole('tab', { name: tab }).click()
+            await expectAccessible(page)
+            expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width)
+          }
         })
       }
     })

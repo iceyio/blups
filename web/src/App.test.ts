@@ -73,6 +73,7 @@ const boop = (x: number, y: number) => {
   }
 }
 const row = (name: string) => screen.getByRole('button', { name: new RegExp(`^${name}`) })
+const back = () => screen.getByRole('button', { name: 'all projects' })
 const panel = (name: string) => screen.queryByRole('region', { name })
 
 test('the chosen project is in the address', async () => {
@@ -80,12 +81,20 @@ test('the chosen project is in the address', async () => {
   await userEvent.click(row('my forum'))
   expect(panel(ODD)).not.toBeNull()
   expect(location.hash).toBe(`#${encodeURIComponent(ODD)}`)
-  await userEvent.click(row('discourse'))
-  expect([panel(ODD), panel('discourse') !== null]).toEqual([null, true])
-  history.back()
-  await vi.waitFor(() => expect(panel(ODD)).not.toBeNull())
-  await userEvent.click(row('my forum'))
+  await userEvent.click(back())
   expect([panel(ODD), location.hash]).toEqual([null, ''])
+  await userEvent.click(row('discourse'))
+  history.go(-2)
+  await vi.waitFor(() => expect(panel(ODD)).not.toBeNull())
+})
+
+test('an open project takes the place of the list, and the focus goes along', async () => {
+  await inside([project('gitea', 5e8), project('discourse', 2e8)])
+  await userEvent.click(row('discourse'))
+  expect(screen.queryByRole('button', { name: /^gitea/ })).toBeNull()
+  expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'discourse' }))
+  await userEvent.click(back())
+  expect(document.activeElement).toBe(row('discourse'))
 })
 
 test('a reload opens the same project', async () => {
@@ -117,6 +126,10 @@ test('the little ones lead to the list', async () => {
   boop(x, y)
   expect(document.activeElement!.querySelector('b')?.textContent).toBe('tiny-11')
   expect(document.activeElement!.tagName).toBe('BUTTON')
+  await userEvent.click(row('gitea'))
+  boop(x, y)
+  await vi.waitFor(() => expect(document.activeElement!.querySelector('b')?.textContent).toBe('tiny-11'))
+  expect(panel('gitea')).toBeNull()
 })
 
 test('hidden and gone', async () => {
@@ -130,13 +143,15 @@ test('hidden and gone', async () => {
   await userEvent.click(await screen.findByText('hidden and gone'))
   await userEvent.click(screen.getByRole('button', { name: 'open old' }))
   expect(panel('old')!.textContent).toContain('gone. its trouble is kept for 14 days.')
+  await userEvent.click(back())
+  await userEvent.click(await screen.findByText('hidden and gone'))
   routes['GET /api/elsewhere'] = [gone]
   await userEvent.click(screen.getByRole('button', { name: 'show again: secret' }))
   await vi.waitFor(() => expect(screen.queryByText('secret')).toBeNull())
   expect(asked.find(({ route }) => route === 'PATCH /api/projects/secret')!.body).toEqual({ hidden: false })
 
   await userEvent.click(row('discourse'))
-  await userEvent.click(screen.getByText('settings'))
+  await userEvent.click(screen.getByRole('tab', { name: 'settings' }))
   routes['GET /api/elsewhere'] = [gone, { key: 'discourse', name: 'discourse', hidden: true, gone: false }]
   await userEvent.click(screen.getByRole('button', { name: 'hide it' }))
   await vi.waitFor(() => expect(location.hash).toBe(''))

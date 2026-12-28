@@ -54,10 +54,23 @@
     selected = key
     history.pushState(null, '', key === null ? location.pathname : `#${encodeURIComponent(key)}`)
     await tick()
+    // the clicked row is gone, so move the focus
+    if (document.activeElement === document.body) panel?.querySelector('h2')?.focus({ preventScroll: true })
     if (panel && matchMedia('(max-width: 859.98px)').matches) {
       const still = matchMedia('(prefers-reduced-motion: reduce)').matches
       panel.scrollIntoView({ behavior: still ? 'auto' : 'smooth', block: 'start' })
     }
+  }
+
+  async function back() {
+    const was = selected
+    await choose(null)
+    if (was !== null) list?.show([was])
+  }
+
+  async function showLittle(keys: string[]) {
+    if (selected !== null) await choose(null)
+    list?.show(keys)
   }
 
   async function unhide(key: string) {
@@ -78,9 +91,9 @@
 {#if session === 'ok'}
   {#if snapshot}
     <main
-      class="mx-auto grid max-w-340 grid-cols-[minmax(0,1fr)] gap-x-12 gap-y-5 px-4 py-4.5 wide:h-dvh wide:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)] wide:grid-rows-[auto_minmax(0,1fr)] wide:gap-y-0 wide:px-11 wide:pt-6.5 wide:pb-7.5"
+      class="mx-auto grid max-w-400 grid-cols-[minmax(0,1fr)] gap-x-14 gap-y-5 px-4 py-4.5 wide:h-dvh wide:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)] wide:grid-rows-[auto_minmax(0,1fr)] wide:gap-y-0 wide:px-11 wide:pt-6.5 wide:pb-7.5"
     >
-      <div class="wide:col-start-2 wide:px-1">
+      <div class="wide:col-start-2">
         <Headline text={snapshot.headline} host={snapshot.host} />
         {#if !snapshot.dockerOk}
           <p class="mb-3">is docker running, and may blups use its socket? it keeps trying.</p>
@@ -92,35 +105,29 @@
         {/if}
       </div>
       <div class="grid h-117.5 wide:col-start-1 wide:row-span-2 wide:row-start-1 wide:h-auto">
-        <Jar {snapshot} {selected} onboop={choose} onlittle={(keys) => list?.show(keys)} />
+        <Jar {snapshot} {selected} onboop={choose} onlittle={showLittle} />
       </div>
-      <div class="grid content-start gap-3 wide:col-start-2 wide:flex wide:min-h-0 wide:flex-col">
-        <div class={['relative wide:min-h-0 wide:flex-none wide:overflow-auto wide:p-1', project || gone ? 'wide:max-h-[45%]' : 'wide:max-h-full']}>
-          <ProjectList
-            bind:this={list}
-            {snapshot}
-            history={live.history}
-            {selected}
-            onchoose={(key) => choose(key === selected ? null : key)}
-          />
+      {#if selected !== null && (project || gone)}
+        <div bind:this={panel} class="scroll-mt-4 wide:col-start-2 wide:min-h-0">
+          {#key selected}
+            <Panel
+              of={selected}
+              name={project?.name ?? gone!.name}
+              {project}
+              now={snapshot.at}
+              memKnown={snapshot.memKnown}
+              onhide={() => choose(null)}
+              onclose={back}
+            />
+          {/key}
+        </div>
+      {:else}
+        <!-- room for focus rings -->
+        <div class="relative wide:col-start-2 wide:-mx-1 wide:min-h-0 wide:overflow-auto wide:p-1">
+          <ProjectList bind:this={list} {snapshot} history={live.history} onchoose={choose} />
           <Elsewhere all={elsewhere} onopen={choose} onunhide={unhide} />
         </div>
-        {#if selected !== null && (project || gone)}
-          <div bind:this={panel} class="scroll-mt-4 wide:min-h-0 wide:flex-1 wide:p-1">
-            {#key selected}
-              <Panel
-                of={selected}
-                name={project?.name ?? gone!.name}
-                {project}
-                now={snapshot.at}
-                memKnown={snapshot.memKnown}
-                onhide={() => choose(null)}
-                onclose={() => choose(null)}
-              />
-            {/key}
-          </div>
-        {/if}
-      </div>
+      {/if}
     </main>
   {/if}
 {:else if session}

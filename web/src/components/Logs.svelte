@@ -236,21 +236,21 @@
   })
 </script>
 
-<div class="grid gap-2">
+<div class="flex flex-col gap-3 wide:min-h-0 wide:flex-1">
   {#if containers.length > 1 || paused || (olderLeft && !saved)}
-    <div class="flex flex-wrap items-center gap-x-4 gap-y-1">
+    <div class="flex flex-wrap items-center gap-2">
       {#if containers.length > 1}
-        <label>
+        <label class="mr-auto flex items-center gap-2">
           show
-          <select bind:value={only} class="rounded-lg border-2 border-rim bg-inside px-2 py-0.5">
+          <select bind:value={only} class="rounded-xl border-2 border-rim bg-inside px-2.5 py-1.5">
             <option value={EVERYTHING}>everything</option>
             {#each containers as container (container)}<option value={container}>{short(container, of)}</option>{/each}
           </select>
         </label>
       {/if}
-      {#if olderLeft && !saved}<button class="link" onclick={older}>older lines</button>{/if}
-      {#if paused}<button class="link" onclick={newer}>newer lines</button>{/if}
-      {#if paused}<button class="link" onclick={newest}>show the newest</button>{/if}
+      {#if olderLeft && !saved}<button class="button" onclick={older}>older lines</button>{/if}
+      {#if paused}<button class="button" onclick={newer}>newer lines</button>{/if}
+      {#if paused}<button class="button" onclick={newest}>show the newest</button>{/if}
     </div>
   {/if}
   {#each unreadable as { container, driver } (container)}
@@ -271,7 +271,7 @@
     aria-busy={busy}
     tabindex="0"
     onscroll={scrolled}
-    class="relative max-h-[min(26rem,65dvh)] overflow-auto overscroll-contain font-mono text-[12.5px]/[1.75] [overflow-anchor:none]"
+    class="relative max-h-[min(26rem,65dvh)] overflow-auto overscroll-contain font-mono text-[12.5px]/[1.75] [overflow-anchor:none] wide:max-h-none wide:min-h-0 wide:flex-1"
   >
     {#each rows as row (row.id)}
       {#if row.id === 'marker'}

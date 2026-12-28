@@ -6,9 +6,9 @@
 </script>
 
 {#if all.length}
-  <details class="px-1 wide:px-2.5">
+  <details class="mt-4 px-1 wide:px-3">
     <summary class="cursor-pointer text-soft">hidden and gone</summary>
-    <ul class="mt-1 grid gap-1">
+    <ul class="mt-2 grid gap-2">
       {#each all as { key, name, hidden, gone } (key)}
         <li class="flex flex-wrap gap-x-4">
           {#if gone}

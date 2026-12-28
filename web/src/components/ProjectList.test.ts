@@ -8,16 +8,15 @@ import ProjectList from './ProjectList.svelte'
 afterEach(cleanup)
 
 const draw = (projects: ProjectNow[], more = {}) => {
-  const props = { snapshot: snapshot(projects, { at: 600_000 }), history: {}, selected: null as string | null, onchoose: vi.fn(), ...more }
+  const props = { snapshot: snapshot(projects, { at: 600_000 }), history: {}, onchoose: vi.fn(), ...more }
   const { container, rerender, component } = render(ProjectList, props)
   const names = () => screen.getAllByRole('button').map((row) => row.querySelector('b')!.textContent)
   return { container, names, props, component, update: (projects: ProjectNow[]) => rerender({ ...props, snapshot: snapshot(projects) }) }
 }
 
 test('sorted by RAM, each a button', async () => {
-  const { names, props } = draw([project('discourse', 2e8), project('gitea', 1.4e9), project('jellyfin', 5e8)], { selected: 'gitea' })
+  const { names, props } = draw([project('discourse', 2e8), project('gitea', 1.4e9), project('jellyfin', 5e8)])
   expect(names()).toEqual(['gitea', 'jellyfin', 'discourse'])
-  expect(screen.getAllByRole('button').map((row) => row.getAttribute('aria-expanded'))).toEqual(['true', 'false', 'false'])
   await userEvent.click(screen.getByRole('button', { name: /jellyfin/ }))
   expect(props.onchoose.mock.calls).toEqual([['jellyfin']])
 })

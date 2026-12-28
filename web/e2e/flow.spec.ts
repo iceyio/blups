@@ -11,6 +11,8 @@ test.describe('slow', () => {
     await page.locator('canvas').click()
     await expect(page.getByRole('region', { name: 'discourse' })).toBeVisible()
     await expect(page.getByText(/^\d\d:\d\d, this is where it got slow$/)).toBeInViewport()
+    const room = await page.getByRole('region', { name: 'discourse' }).evaluate((panel) => [panel.scrollHeight, panel.clientHeight])
+    expect(room[0], 'only the logs scroll, not the panel around them').toBe(room[1])
   })
 })
 
@@ -49,8 +51,8 @@ test.describe('down', () => {
     await expect(page.getByRole('log')).not.toContainText('GET /')
     await expect(page.getByRole('log')).toContainText('checkpoint')
 
-    await page.getByText('settings').focus()
-    await press('Enter')
+    await page.getByRole('tab', { name: 'logs' }).focus()
+    await press('ArrowLeft')
     await tabTo('textbox', 'name')
     await press('Control+A')
     await page.keyboard.type('my forum')
@@ -59,6 +61,8 @@ test.describe('down', () => {
 
     await page.reload()
     await page.getByRole('heading', { name: 'my forum' }).waitFor()
+    await tabTo('button', 'all projects')
+    await press('Enter')
     await tabTo('button', /^discord-bot/)
     await press('Enter')
     await tabTo('button', 'got it')
@@ -98,6 +102,7 @@ test.describe('forty', () => {
       const name = `app-${String(n).padStart(2, '0')}`
       await page.getByRole('button', { name: new RegExp(`^${name}`) }).click()
       await expect(page.getByRole('region', { name })).toBeVisible()
+      await page.getByRole('button', { name: 'all projects' }).click()
     }
     await settled(page)
   })

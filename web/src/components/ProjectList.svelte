@@ -3,8 +3,8 @@
   import { HEIGHT, spark, WIDTH } from '../lib/spark'
   import { ram, speed } from '../lib/words'
 
-  type Props = { snapshot: Snapshot; history: History; selected: string | null; onchoose: (key: string) => void }
-  let { snapshot, history, selected, onchoose }: Props = $props()
+  type Props = { snapshot: Snapshot; history: History; onchoose: (key: string) => void }
+  let { snapshot, history, onchoose }: Props = $props()
 
   const FACES: Record<Face, string> = { happy: '', sleepy: 'sleepy', stuffed: 'stuffed', fellOver: 'fell over' }
 
@@ -45,9 +45,8 @@
     <li>
       <button
         onclick={() => onchoose(project.key)}
-        aria-expanded={selected === project.key}
         style:--jelly="var(--color-jelly-{project.color % 5})"
-        class="grid w-full grid-cols-[20px_minmax(0,7rem)_4rem_minmax(0,1fr)_4rem] items-center gap-x-2 rounded-xl px-1 py-1.75 text-left hover:bg-inside/50 aria-expanded:bg-inside wide:grid-cols-[20px_minmax(0,10rem)_4.6rem_minmax(0,1fr)_4.9rem] wide:gap-x-2.5 wide:px-2.5"
+        class="grid w-full grid-cols-[20px_minmax(0,7rem)_4rem_minmax(0,1fr)_4rem] items-center gap-x-2 rounded-2xl px-1 py-2.75 text-left hover:bg-inside/60 wide:grid-cols-[20px_minmax(0,10rem)_4.6rem_minmax(0,1fr)_4.9rem] wide:gap-x-3 wide:px-3 wide:py-3.25"
       >
         <i
           class={[
