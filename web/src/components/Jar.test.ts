@@ -24,7 +24,7 @@ afterEach(() => {
 test('what it says', () => {
   const drawn = stubCanvas({ reducedMotion: true })
   const { container } = jar()
-  expect(drawn.texts()).toEqual(expect.arrayContaining(['the system itself, 340 MB', '2 GB', 'free', 'gitea', '1.4 GB', '810 ms, usually 90', 'z', 'discourse', '240 MB']))
+  expect(drawn.texts()).toEqual(expect.arrayContaining(['system, 340 MB', '2 GB', 'free', 'gitea', '1.4 GB', 'slow, 810 ms', 'z', 'discourse', '240 MB']))
   expect([...container.querySelectorAll('[data-mark]')].map((mark) => mark.textContent)).toEqual(['1 GB', '2 GB', '3 GB'])
 })
 
@@ -39,9 +39,10 @@ test('boop or drag', () => {
   drawn.run()
   const { x, y } = drawn.find('gitea')
   pointer('down', x, y)
+  expect(props.onboop.mock.calls, 'at the press, not once it is let go').toEqual([['gitea']])
   pointer('move', x + 7, y)
   pointer('up', x + 7, y)
-  expect(props.onboop.mock.calls).toEqual([['gitea']])
+  expect(props.onboop).toHaveBeenCalledTimes(1)
   drawn.run()
 
   const again = drawn.find('gitea')
@@ -49,7 +50,7 @@ test('boop or drag', () => {
   pointer('move', again.x + 8, again.y)
   pointer('move', again.x, again.y)
   pointer('up', again.x, again.y)
-  expect(props.onboop, 'a drag that came back is still a drag').toHaveBeenCalledTimes(1)
+  expect(props.onboop, 'a drag chooses it as well').toHaveBeenCalledTimes(2)
   expect(drawn.run(), 'it comes to rest after being let go').toBeGreaterThan(10)
 
   // the browser took over to scroll
@@ -58,7 +59,22 @@ test('boop or drag', () => {
   pointer('cancel', last.x, last.y)
   pointer('down', 293, 4)
   pointer('up', 293, 4)
-  expect(props.onboop).toHaveBeenCalledTimes(1)
+  expect(props.onboop).toHaveBeenCalledTimes(3)
+})
+
+test('on a narrow page, a jelly is chosen once it is let go', () => {
+  const drawn = stubCanvas({ reducedMotion: false })
+  vi.stubGlobal('matchMedia', (query: string) => ({ matches: query.includes('max-width') }))
+  const { pointer, props } = jar()
+  drawn.run()
+  const { x, y } = drawn.find('gitea')
+  pointer('down', x, y)
+  pointer('move', x + 20, y)
+  expect(props.onboop).not.toHaveBeenCalled()
+  pointer('up', x + 20, y)
+  pointer('down', x, y)
+  pointer('cancel', x, y)
+  expect(props.onboop, 'not when the browser took over to scroll').toHaveBeenCalledTimes(1)
 })
 
 test('little ones', () => {
@@ -149,7 +165,7 @@ test('text stays on its jelly, also in a crowd', () => {
 test('an empty jar can be drawn', () => {
   const drawn = stubCanvas({ reducedMotion: true })
   jar([])
-  expect(drawn.texts()).toEqual(['the system itself, 340 MB', '2 GB', 'free'])
+  expect(drawn.texts()).toEqual(['system, 340 MB', '2 GB', 'free'])
 })
 
 test('leaving stops everything', () => {

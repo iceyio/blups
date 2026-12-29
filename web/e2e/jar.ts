@@ -65,6 +65,9 @@ export class Server {
   }
 }
 
+// the screen reader headline
+export const news = (page: Page) => page.locator('[aria-live=polite]')
+
 export async function setUp(page: Page, server: Server) {
   await page.goto(server.url)
   await page.getByLabel('password').fill(PASSWORD)

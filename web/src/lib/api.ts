@@ -23,6 +23,7 @@ export type ContainerNow = {
   state: 'running' | 'paused' | 'restarting' | 'exited' | 'created' | 'dead'
   exitCode: number | null
   logDriver: string
+  started: number | null
 }
 
 export type ProjectNow = {
@@ -41,7 +42,7 @@ export type ProjectNow = {
   containers: ContainerNow[]
 }
 
-export type Host = { memTotal: number; memAvailable: number; cpuPct: number; diskPct: number }
+export type Host = { memTotal: number; memAvailable: number; cpuPct: number; diskPct: number; booted: number | null }
 
 export type Snapshot = {
   at: number
@@ -69,6 +70,7 @@ export type Incident = {
   container: string | null
   exitCode: number | null
   oom: boolean
+  read: boolean
   before: Minute[]
   lines: LogLine[]
 }
@@ -122,6 +124,7 @@ export const api = {
   },
   incidents: (key: string) => ask<Incident[]>('GET', `${of(key)}/incidents`),
   incident: (id: number) => ask<Incident>('GET', `/incidents/${id}`),
+  read: (id: number) => ask<void>('POST', `/incidents/${id}/read`),
   change: (key: string, change: Change) => ask<{ check: Check | null }>('PATCH', of(key), change),
   dismiss: (key: string) => ask<void>('POST', `${of(key)}/dismiss`),
   elsewhere: () => ask<Elsewhere[]>('GET', '/elsewhere'),

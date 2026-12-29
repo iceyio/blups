@@ -139,50 +139,50 @@ pub struct Named<'a> {
 
 pub fn headline(projects: &[Named], host: &Host, now: Ms) -> String {
     if projects.is_empty() {
-        return "nothing in here yet. start a container and it'll drop in.".into();
+        return "no containers found.".into();
     }
     let Some(top) = projects.iter().filter_map(|p| p.problems.iter().min()).min() else {
-        return "everyone's comfy.".into();
+        return "no problems detected.".into();
     };
     let same =
         |p: &&Named| p.problems.iter().min().is_some_and(|q| std::mem::discriminant(q) == std::mem::discriminant(top));
     let sharing: Vec<&Named> = projects.iter().filter(same).collect();
     let crash = matches!(top, Problem::FellOver { .. });
     let Some(worst) = sharing.iter().max_by_key(|p| (p.fell_at.filter(|_| crash), p.mem)) else {
-        return "everyone's comfy.".into();
+        return "no problems detected.".into();
     };
 
     let name = worst.name;
     let others = sharing.len() - 1;
     if others > 0 {
         let what = match top {
-            Problem::FellOver { .. } => "fell over",
-            Problem::NotAnswering => "aren't answering",
-            Problem::MachineTight => "are taking all the space",
-            Problem::NearLimit { .. } => "are almost at their memory limit",
-            Problem::Slow => "are sleepy",
-            Problem::Unhealthy { .. } => "aren't feeling well",
-            Problem::RamJump => "have been eating",
+            Problem::FellOver { .. } => "crashed",
+            Problem::NotAnswering => "are not responding",
+            Problem::MachineTight => "are using most of the ram",
+            Problem::NearLimit { .. } => "are near their memory limit",
+            Problem::Slow => "are responding slowly",
+            Problem::Unhealthy { .. } => "are failing their health checks",
+            Problem::RamJump => "are using more ram than usual",
         };
         return format!("{name} and {others} other{} {what}.", if others == 1 { "" } else { "s" });
     }
     match top {
         Problem::FellOver { .. } => match now - worst.fell_at.unwrap_or(now) {
-            ago if ago < MINUTE => format!("{name} just fell over."),
-            ago => format!("{name} fell over {} ago.", how_long(ago)),
+            ago if ago < MINUTE => format!("{name} crashed just now."),
+            ago => format!("{name} crashed {} ago.", how_long(ago)),
         },
-        Problem::NotAnswering => format!("{name} isn't answering."),
+        Problem::NotAnswering => format!("{name} is not responding."),
         Problem::MachineTight if worst.mem > host.mem_total / 2 => {
-            format!("it's getting tight. {name} has over half the space.")
+            format!("low memory. {name} is using over half of the ram.")
         }
-        Problem::MachineTight => format!("it's getting tight. {name} is the biggest."),
-        Problem::NearLimit { .. } => format!("{name} is almost at its memory limit."),
+        Problem::MachineTight => format!("low memory. {name} is using the most ram."),
+        Problem::NearLimit { .. } => format!("{name} is near its memory limit."),
         Problem::Slow if worst.problems.contains(&Problem::RamJump) => {
-            format!("{name} is sleepy, and it's been eating.")
+            format!("{name} is responding slowly and using more ram than usual.")
         }
-        Problem::Slow => format!("{name} is sleepy."),
-        Problem::Unhealthy { .. } => format!("{name} isn't feeling well."),
-        Problem::RamJump => format!("{name} has been eating."),
+        Problem::Slow => format!("{name} is responding slowly."),
+        Problem::Unhealthy { .. } => format!("{name} is failing its health check."),
+        Problem::RamJump => format!("{name} is using more ram than usual."),
     }
 }
 
@@ -355,33 +355,33 @@ mod tests {
     fn headline_for_one() {
         use Problem::*;
         for (problems, mem, expected) in [
-            (&[][..], 1, "everyone's comfy."),
-            (&[NotAnswering], 1, "gitea isn't answering."),
-            (&[MachineTight], 501, "it's getting tight. gitea has over half the space."),
-            (&[MachineTight], 500, "it's getting tight. gitea is the biggest."),
-            (&[near()], 1, "gitea is almost at its memory limit."),
-            (&[Slow], 1, "gitea is sleepy."),
-            (&[RamJump, Slow], 1, "gitea is sleepy, and it's been eating."),
-            (&[unhealthy()], 1, "gitea isn't feeling well."),
-            (&[RamJump], 1, "gitea has been eating."),
-            (&[RamJump, NotAnswering], 1, "gitea isn't answering."),
+            (&[][..], 1, "no problems detected."),
+            (&[NotAnswering], 1, "gitea is not responding."),
+            (&[MachineTight], 501, "low memory. gitea is using over half of the ram."),
+            (&[MachineTight], 500, "low memory. gitea is using the most ram."),
+            (&[near()], 1, "gitea is near its memory limit."),
+            (&[Slow], 1, "gitea is responding slowly."),
+            (&[RamJump, Slow], 1, "gitea is responding slowly and using more ram than usual."),
+            (&[unhealthy()], 1, "gitea is failing its health check."),
+            (&[RamJump], 1, "gitea is using more ram than usual."),
+            (&[RamJump, NotAnswering], 1, "gitea is not responding."),
         ] {
             assert_eq!(says(&[("gitea", problems, mem), ("discourse", &[], 900)]), expected);
         }
-        assert_eq!(says(&[]), "nothing in here yet. start a container and it'll drop in.");
+        assert_eq!(says(&[]), "no containers found.");
     }
 
     #[test]
     fn headline_for_a_crash() {
         let now = 1_000_000_000;
         for (seconds, expected) in [
-            (0, "discord-bot just fell over."),
-            (59, "discord-bot just fell over."),
-            (60, "discord-bot fell over 1 minute ago."),
-            (4 * 60 + 30, "discord-bot fell over 4 minutes ago."),
-            (3600, "discord-bot fell over 1 hour ago."),
-            (47 * 3600, "discord-bot fell over 47 hours ago."),
-            (72 * 3600, "discord-bot fell over 3 days ago."),
+            (0, "discord-bot crashed just now."),
+            (59, "discord-bot crashed just now."),
+            (60, "discord-bot crashed 1 minute ago."),
+            (4 * 60 + 30, "discord-bot crashed 4 minutes ago."),
+            (3600, "discord-bot crashed 1 hour ago."),
+            (47 * 3600, "discord-bot crashed 47 hours ago."),
+            (72 * 3600, "discord-bot crashed 3 days ago."),
         ] {
             let bot = Named { name: "discord-bot", problems: &[fell()], mem: 0, fell_at: Some(now - seconds * 1000) };
             assert_eq!(headline(&[bot], &Host::default(), now), expected);
@@ -392,19 +392,22 @@ mod tests {
     fn headline_for_several() {
         use Problem::*;
         for (problem, expected) in [
-            (Slow, "gitea and 2 others are sleepy."),
-            (fell(), "gitea and 2 others fell over."),
-            (NotAnswering, "gitea and 2 others aren't answering."),
-            (near(), "gitea and 2 others are almost at their memory limit."),
-            (unhealthy(), "gitea and 2 others aren't feeling well."),
-            (RamJump, "gitea and 2 others have been eating."),
+            (Slow, "gitea and 2 others are responding slowly."),
+            (fell(), "gitea and 2 others crashed."),
+            (NotAnswering, "gitea and 2 others are not responding."),
+            (near(), "gitea and 2 others are near their memory limit."),
+            (unhealthy(), "gitea and 2 others are failing their health checks."),
+            (RamJump, "gitea and 2 others are using more ram than usual."),
         ] {
             let p = std::slice::from_ref(&problem);
             // smaller problems don't count
             assert_eq!(says(&[("discourse", p, 1), ("gitea", p, 9), ("discord-bot", p, 2), ("db", &[], 50)]), expected);
         }
-        assert_eq!(says(&[("discourse", &[Slow], 1), ("gitea", &[Slow, RamJump], 9)]), "gitea and 1 other are sleepy.");
-        assert_eq!(says(&[("discourse", &[RamJump], 90), ("gitea", &[Slow], 9)]), "gitea is sleepy.");
+        assert_eq!(
+            says(&[("discourse", &[Slow], 1), ("gitea", &[Slow, RamJump], 9)]),
+            "gitea and 1 other are responding slowly."
+        );
+        assert_eq!(says(&[("discourse", &[RamJump], 90), ("gitea", &[Slow], 9)]), "gitea is responding slowly.");
     }
 
     #[test]
@@ -412,6 +415,6 @@ mod tests {
         let problems = [fell()];
         let named = |name, mem, fell_at| Named { name, problems: &problems, mem, fell_at: Some(fell_at) };
         let text = headline(&[named("old", 900, 1), named("new", 1, 2)], &Host::default(), 10);
-        assert_eq!(text, "new and 1 other fell over.");
+        assert_eq!(text, "new and 1 other crashed.");
     }
 }

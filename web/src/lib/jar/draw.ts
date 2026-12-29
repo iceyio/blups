@@ -33,8 +33,8 @@ function look(project: ProjectNow, memKnown: boolean): Look {
   const { speed, presence, containers } = project
   const outline = presence !== 'running'
   const facts = outline ? (presence === 'stopped' ? ['stopped'] : []) : memKnown ? [bytes(project.mem)] : []
-  if (!outline && speed.state === 'slow') facts.push(`${speed.ms} ms, usually ${speed.usual}`)
-  if (!outline && speed.state === 'down') facts.push('not answering')
+  if (!outline && speed.state === 'slow') facts.push(`slow, ${speed.ms} ms`)
+  if (!outline && speed.state === 'down') facts.push('not responding')
   return {
     name: project.name,
     facts,
@@ -246,7 +246,7 @@ export function draw(g: CanvasRenderingContext2D, sim: JarSim, theme: Theme, { s
   g.fillStyle = theme.ink
   if (height - floor > 20) {
     g.font = `500 14px ${theme.font}`
-    g.fillText(`the system itself, ${bytes(snapshot.systemMem)}`, width / 2, floor + (height - floor) / 2 + 5)
+    g.fillText(`system, ${bytes(snapshot.systemMem)}`, width / 2, floor + (height - floor) / 2 + 5)
   }
   const highest = Math.min(...sim.bodies.map(({ points }) => box(points).top))
   if (memAvailable > memTotal * 0.175 && highest > 96) {

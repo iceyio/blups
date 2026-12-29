@@ -1,15 +1,15 @@
-import { expect, expectAccessible, PASSWORD, setUp, settled, test } from './jar.ts'
+import { expect, expectAccessible, news, PASSWORD, setUp, settled, test } from './jar.ts'
 
 // expected headline and the project to open
 const SCENES: Record<string, [headline: RegExp, open: string | null]> = {
   // slowest one first
-  slow: [/^discourse is sleepy, and it's been eating\.$/, 'discourse'],
-  fine: [/^everyone's comfy\.$/, 'discourse'],
+  slow: [/^discourse is responding slowly and using more ram than usual\.$/, 'discourse'],
+  fine: [/^no problems detected\.$/, 'discourse'],
   full: [/discourse/, 'discourse'],
-  down: [/^discord-bot (just )?fell over/, 'discord-bot'],
+  down: [/^discord-bot crashed/, 'discord-bot'],
   empty: [/./, null],
-  forty: [/^everyone's comfy\.$/, 'app-20'],
-  'odd-names': [/^everyone's comfy\.$/, 'my forum/über 🫙'],
+  forty: [/^no problems detected\.$/, 'app-20'],
+  'odd-names': [/^no problems detected\.$/, 'my forum/über 🫙'],
   'no-memory': [/./, 'discourse'],
 }
 
@@ -19,7 +19,7 @@ for (const [scene, [headline, open]] of Object.entries(SCENES)) {
 
     test('on a big screen and on a phone', async ({ page, server }, info) => {
       await setUp(page, server)
-      await expect(page.getByRole('heading', { level: 1 })).toHaveText(headline, { timeout: 120_000 })
+      await expect(news(page)).toHaveText(headline, { timeout: 120_000 })
       if (open) {
         await page.getByRole('button', { name: open }).first().click()
         await expect(page.getByRole('region', { name: open })).toBeVisible()
@@ -38,10 +38,23 @@ for (const [scene, [headline, open]] of Object.entries(SCENES)) {
           if (width === 1360) expect(size[1], 'the page itself does not scroll').toBe(860)
           await expectAccessible(page)
           if (!open) return
-          for (const tab of ['trouble', 'settings', 'logs']) {
-            await page.getByRole('tab', { name: tab }).click()
+          for (const name of ['alerts', 'settings']) {
+            const more = page.getByRole('button', { name: 'more' })
+            await more.click()
+            const item = page.getByRole('button', { name: new RegExp(`^${name}`) })
+            await expect(item).toBeInViewport({ ratio: 1 })
+            const [button, menu] = [(await more.boundingBox())!, (await item.boundingBox())!]
+            expect(Math.abs(menu.y - (button.y + button.height)), 'the menu is at its button').toBeLessThan(200)
+            await expectAccessible(page)
+            await page.screenshot({ path: info.outputPath(`${width}-menu.png`) })
+            await item.click()
+            await expect(page.getByRole('dialog')).toBeInViewport({ ratio: 1 })
             await expectAccessible(page)
             expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width)
+            await page.screenshot({ path: info.outputPath(`${width}-${name}.png`) })
+            await page.keyboard.press('Escape')
+            await expect(page.getByRole('dialog')).toHaveCount(0)
+            await expect(more, 'the focus is back').toBeFocused()
           }
         })
       }
@@ -71,7 +84,7 @@ for (const theme of ['butter', 'sky', 'stone', 'pink', 'night']) {
       await expectAccessible(page)
       expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width)
       await page.screenshot({ path: info.outputPath(`${theme}-${width}.png`) })
-      await page.getByRole('button', { name: 'all projects' }).click()
+      await page.getByRole('button', { name: 'back', exact: true }).click()
     }
     await page.reload()
     await expect(page.locator('html')).toHaveAttribute('data-theme', theme)
@@ -101,6 +114,6 @@ test('setup and login', async ({ page, server, browser }) => {
   expect(await other.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
   await other.getByLabel('password').fill(PASSWORD)
   await other.getByRole('button', { name: 'sign in' }).click()
-  await expect(other.getByRole('heading', { level: 1 })).toHaveText("everyone's comfy.")
+  await expect(news(other)).toHaveText("no problems detected.")
   await other.context().close()
 })

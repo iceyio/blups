@@ -63,14 +63,14 @@ test('signed out', async () => {
   await vi.waitFor(() => expect(FakeSocket.all.length).toBe(1))
   FakeSocket.all[0].open()
   FakeSocket.all[0].say(snapshot([project('gitea', 5e8)]))
-  await screen.findByText("everyone's comfy.")
+  await screen.findByText("no problems detected.")
   routes['GET /api/history'] = refuse(401, 'log in first.')
   routes['GET /api/session'] = { state: 'login' }
   FakeSocket.all[0].drop()
   expect((await screen.findByRole('status')).textContent).toBe('lost touch with the server, trying again')
   await screen.findByLabelText('password', {}, { timeout: 3000 })
   expect(screen.queryByText('choose a password.')).toBeNull()
-  expect(screen.queryByText("everyone's comfy."), 'nothing of the jar is left').toBeNull()
+  expect(screen.queryByText("no problems detected."), 'nothing of the jar is left').toBeNull()
 })
 
 test('the password can be typed at once, and typed over when it was wrong', async () => {
@@ -108,7 +108,7 @@ const boop = (x: number, y: number) => {
   }
 }
 const row = (name: string) => screen.getByRole('button', { name: new RegExp(`^${name}`) })
-const back = () => screen.getByRole('button', { name: 'all projects' })
+const back = () => screen.getByRole('button', { name: 'back' })
 const panel = (name: string) => screen.queryByRole('region', { name })
 
 test('the chosen project is in the address', async () => {
@@ -139,7 +139,7 @@ test('log out, and every login starts with all projects', async () => {
   })
   await userEvent.click(row('gitea'))
   await userEvent.click(screen.getByRole('button', { name: 'sign out', hidden: true }))
-  expect(screen.queryByLabelText('password')).toBeNull()
+  expect((await screen.findByRole('alert')).textContent).toBe('something went wrong.')
   routes['POST /api/logout'] = new Response(null, { status: 204 })
   await userEvent.click(screen.getByRole('button', { name: 'sign out', hidden: true }))
   await userEvent.type(await screen.findByLabelText('password'), 'correct horse{Enter}')
@@ -214,7 +214,7 @@ test('hidden and gone', async () => {
   })
   await userEvent.click(await screen.findByText('hidden and gone'))
   await userEvent.click(screen.getByRole('button', { name: 'open old' }))
-  expect(panel('old')!.textContent).toContain('gone. its trouble is kept for 14 days.')
+  expect(panel('old')!.textContent).toContain('gone. its alerts are kept for 14 days.')
   await userEvent.click(back())
   await userEvent.click(await screen.findByText('hidden and gone'))
   routes['GET /api/elsewhere'] = [gone]
@@ -223,9 +223,8 @@ test('hidden and gone', async () => {
   expect(asked.find(({ route }) => route === 'PATCH /api/projects/secret')!.body).toEqual({ hidden: false })
 
   await userEvent.click(row('discourse'))
-  await userEvent.click(screen.getByRole('tab', { name: 'settings' }))
   routes['GET /api/elsewhere'] = [gone, { key: 'discourse', name: 'discourse', hidden: true, gone: false }]
-  await userEvent.click(screen.getByRole('button', { name: 'hide it' }))
+  await userEvent.click(screen.getByRole('button', { name: 'hide', hidden: true }))
   await vi.waitFor(() => expect(location.hash).toBe(''))
   say([])
   await screen.findByRole('button', { name: 'show again: discourse' })
@@ -233,7 +232,7 @@ test('hidden and gone', async () => {
 
 test('docker is gone', async () => {
   await inside([project('discourse', 2e8)], { dockerOk: false, headline: "can't reach docker." })
-  expect(screen.getByText('is docker running, and may blups use its socket? it keeps trying.')).toBeTruthy()
+  expect(screen.getByText("can't reach docker. is it running, and may blups use its socket? it keeps trying.")).toBeTruthy()
   expect(document.querySelector('canvas')!.parentElement!.className).toContain('grayscale')
 })
 
@@ -243,4 +242,50 @@ test('no memory numbers', async () => {
   expect(screen.getByRole('link', { name: 'how to turn it on' }).getAttribute('rel')).toBe('noreferrer')
   expect(drawn.texts()).toEqual(expect.arrayContaining(['discourse', 'gitea']))
   expect([...drawn.texts(), document.body.textContent].join()).not.toMatch(/(^|\D)0 MB/)
+})
+
+const SLOW = project('gitea', 5e8, { problems: [{ kind: 'slow' }], face: 'sleepy' })
+const slowAlert = { id: 7, project: 'gitea', kind: 'slow', start: 1, end: null, count: 1, container: null, exitCode: null, oom: false, read: false }
+
+test('a new alert is announced once, and opens at its line in the logs', async () => {
+  const { asked, routes, say } = await inside([project('gitea', 5e8), project('discourse', 2e8, { problems: [{ kind: 'ramJump' }] })])
+  expect(screen.queryByRole('region', { name: 'notifications' }), 'what was there already is no news').toBeNull()
+  Object.assign(routes, {
+    'GET /api/projects/gitea/incidents': [slowAlert],
+    'GET /api/projects/gitea/logs?around=1': { lines: [], unreadable: [], more: false },
+    'GET /api/incidents/7': { ...slowAlert, before: [], lines: [] },
+    'POST /api/incidents/7/read': new Response(null, { status: 204 }),
+  })
+  say([SLOW])
+  const toast = await screen.findByRole('button', { name: 'gitea responses got slow' })
+  say([{ ...SLOW, mem: 6e8 }])
+  await userEvent.click(toast)
+  await vi.waitFor(() => expect(asked.some(({ route }) => route === 'POST /api/incidents/7/read')).toBe(true))
+  expect(panel('gitea')).not.toBeNull()
+  expect(asked.some(({ route }) => route === 'GET /api/projects/gitea/logs?around=1')).toBe(true)
+  expect(screen.queryByRole('region', { name: 'notifications' }), 'and it is gone, not back again').toBeNull()
+})
+
+test('a press on nothing closes the project', async () => {
+  const { drawn } = await inside([project('gitea', 5e8)])
+  const canvas = document.querySelector('canvas')!
+  const at = (type: string, on: Element, x = 293, y = 4) =>
+    on.dispatchEvent(new PointerEvent(type, { clientX: x, clientY: y, pointerId: 1, bubbles: true, cancelable: true }))
+  const press = async (from: Element, to = from, x?: number, y?: number) => {
+    at('pointerdown', from, x, y)
+    at('pointerup', to, x, y)
+    at('click', to, x, y)
+    await new Promise((done) => setTimeout(done))
+  }
+  await userEvent.click(row('gitea'))
+  const { x, y } = drawn.find('gitea')
+  await press(canvas, canvas, x, y)
+  await press(screen.getByRole('heading', { name: 'gitea' }))
+  await press(screen.getByRole('heading', { name: 'gitea' }), document.querySelector('main')!)
+  expect(panel('gitea'), 'not on its jelly, in its panel, or when text was selected from there').not.toBeNull()
+  await press(canvas)
+  expect([panel('gitea'), location.hash], 'the empty part of the jar').toEqual([null, ''])
+  await userEvent.click(row('gitea'))
+  await press(document.querySelector('main')!)
+  expect(panel('gitea')).toBeNull()
 })

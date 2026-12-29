@@ -64,6 +64,6 @@ test('stopped projects keep their own outline, however many there are', () => {
 })
 
 test('no total does not divide by zero', () => {
-  const { jellies } = arrange(snapshot([project('gitea', 1e9)], { host: { memTotal: 0, memAvailable: 0, cpuPct: 0, diskPct: 0 } }), 600, 800)
+  const { jellies } = arrange(snapshot([project('gitea', 1e9)], { host: { memTotal: 0, memAvailable: 0, cpuPct: 0, diskPct: 0, booted: null } }), 600, 800)
   expect(Number.isFinite(jellies[0].area)).toBe(true)
 })

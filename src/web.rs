@@ -100,6 +100,7 @@ pub fn router(handle: Handle, auth: Arc<Auth>) -> Router {
         .route("/projects/{key}/incidents", get(incidents))
         .route("/projects/{key}/dismiss", post(dismiss))
         .route("/incidents/{id}", get(incident))
+        .route("/incidents/{id}/read", post(read_incident))
         .route("/elsewhere", get(elsewhere))
         .fallback(async || Failure(StatusCode::NOT_FOUND, "there is nothing here."))
         .layer(from_fn_with_state(app.clone(), only_with_session));
@@ -317,6 +318,9 @@ async fn logs(State(app): Shared, Path(key): Path<String>, Query(range): Query<R
     let read = |from, before, limit| app.handle.logs(&key, from, before, limit);
     let found = if let Some(at) = range.around {
         let mut before = read(Some(at - BEFORE_MARKER), Some(at), LINES_FROM / 2).await?;
+        if before.lines.is_empty() {
+            before = read(None, Some(at), LINES).await?;
+        }
         let after = read(Some(at), None, LINES_FROM / 2).await?;
         before.lines.extend(after.lines);
         Logs { lines: before.lines, ..after }
@@ -363,7 +367,12 @@ async fn incidents(State(app): Shared, Path(key): Path<String>) -> Answer<Json<V
 
 async fn incident(State(app): Shared, Path(id): Path<i64>) -> Answer<Json<Incident>> {
     let found = app.handle.with_store(move |store| store.incident(id)).await?;
-    found.map(Json).ok_or(Failure(StatusCode::NOT_FOUND, "that one is gone. trouble is kept for 14 days."))
+    found.map(Json).ok_or(Failure(StatusCode::NOT_FOUND, "that one is gone. alerts are kept for 14 days."))
+}
+
+async fn read_incident(State(app): Shared, Path(id): Path<i64>) -> Answer<StatusCode> {
+    app.handle.with_store(move |store| store.mark_read(id)).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// missing = unchanged, `null` = back to the label

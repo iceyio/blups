@@ -25,7 +25,7 @@
   let scene: Scene
   let paint = (_blink = false) => {}
   let frame = 0
-  let held: { key: string; x: number; y: number; dragging: boolean } | null = null
+  let held: { key: string; x: number; y: number; dragging: boolean; chosen: boolean } | null = null
   // last one that wobbled from being selected
   let booped: string | null = null
 
@@ -120,13 +120,26 @@
     return { x: event.clientX - left, y: event.clientY - top }
   }
 
+  function choose(key: string) {
+    booped = key
+    onboop(key)
+  }
+
   function press(event: PointerEvent) {
     const { x, y } = spot(event)
     const key = sim?.at(x, y)
     if (!key) return
-    held = { key, x, y, dragging: false }
+    // not a click on the background
+    event.preventDefault()
     canvas.setPointerCapture(event.pointerId)
+    // on small screens selecting scrolls to the panel, so wait for the release
+    const chosen = key !== LITTLE && !matchMedia('(max-width: 859.98px)').matches
+    held = { key, x, y, dragging: false, chosen }
+    if (chosen) choose(key)
   }
+
+  // or the browser steals the focus from the panel
+  const keepFocus = (event: MouseEvent) => event.preventDefault()
 
   function move(event: PointerEvent) {
     const { x, y } = spot(event)
@@ -152,12 +165,11 @@
 
   function letGo() {
     const was = release()
-    if (!was || was.dragging || !sim) return
-    sim.poke(was.key, was.x, was.y)
+    if (!was || !sim) return
+    if (!was.dragging) sim.poke(was.key, was.x, was.y)
     show()
-    if (was.key === LITTLE) return onlittle(scene.looks.get(LITTLE)?.keys ?? [])
-    booped = was.key
-    onboop(was.key)
+    if (was.key === LITTLE) return was.dragging || onlittle(scene.looks.get(LITTLE)?.keys ?? [])
+    if (!was.chosen) choose(was.key)
   }
 </script>
 
@@ -174,6 +186,7 @@
         aria-hidden="true"
         class="size-full touch-pan-y"
         onpointerdown={press}
+        onmousedown={keepFocus}
         onpointermove={move}
         onpointerup={letGo}
         onpointercancel={release}

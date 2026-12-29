@@ -100,7 +100,10 @@ impl Scene {
         let (total, free) = (4000 * MB, (4000 * MB).saturating_sub(used));
         _ = std::fs::write(dir.join("meminfo"), format!("MemTotal: {} kB\nMemAvailable: {} kB\n", kb(total), kb(free)));
         let busy = seconds * self.cpu;
-        _ = std::fs::write(dir.join("stat"), format!("cpu {busy} 0 0 {} 0 0 0 0\n", seconds * 100 - busy));
+        const DAY: i64 = 24 * 60 * MINUTE;
+        let booted = (now() / DAY - 12) * DAY / 1000;
+        let stat = format!("cpu {busy} 0 0 {} 0 0 0 0\nbtime {booted}\n", seconds * 100 - busy);
+        _ = std::fs::write(dir.join("stat"), stat);
     }
 
     /// a day of normal history

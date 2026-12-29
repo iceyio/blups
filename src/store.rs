@@ -15,7 +15,8 @@ use crate::rules::Usual;
 const DAY: Ms = 24 * 60 * 60_000;
 const KEEP_MINUTES: Ms = 7 * DAY;
 const KEEP_INCIDENTS: Ms = 14 * DAY;
-const MAX_INCIDENTS: u32 = 200;
+/// per project, so one crash loop doesn't push out the rest
+const MAX_INCIDENTS: u32 = 50;
 pub const SESSION_LIFE: Ms = 30 * DAY;
 pub const COLORS: u8 = 5;
 
@@ -62,6 +63,8 @@ pub struct Incident {
     pub container: Option<String>,
     pub exit_code: Option<i64>,
     pub oom: bool,
+    /// only `mark_read` changes this
+    pub read: bool,
     pub before: Vec<Minute>,
     pub lines: Vec<LogLine>,
 }
@@ -107,6 +110,9 @@ impl Store {
         let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if version == 0 {
             db.execute_batch(SCHEMA)?;
+        }
+        if version < 2 {
+            db.execute_batch(ADD_READ)?;
         }
         Ok(Self(Arc::new(Mutex::new(db))))
     }
@@ -248,6 +254,11 @@ impl Store {
         Ok(())
     }
 
+    pub fn mark_read(&self, id: i64) -> Result<()> {
+        self.db().execute("UPDATE incidents SET read = 1 WHERE id = ?", [id])?;
+        Ok(())
+    }
+
     pub fn end_incident(&self, id: i64, at: Ms) -> Result<()> {
         self.db().execute("UPDATE incidents SET end = ? WHERE id = ?", params![at, id])?;
         Ok(())
@@ -256,7 +267,7 @@ impl Store {
     pub fn incidents(&self, project: &str) -> Result<Vec<Incident>> {
         let db = self.db();
         let mut query = db.prepare_cached(
-            "SELECT id, project, kind, start, end, count, container, exit_code, oom, NULL, NULL
+            "SELECT id, project, kind, start, end, count, container, exit_code, oom, read, NULL, NULL
              FROM incidents WHERE project = ? ORDER BY start DESC, id DESC",
         )?;
         let mut rows = query.query([project])?;
@@ -270,7 +281,7 @@ impl Store {
     pub fn incident(&self, id: i64) -> Result<Option<Incident>> {
         let db = self.db();
         let mut query = db.prepare_cached(
-            "SELECT id, project, kind, start, end, count, container, exit_code, oom, before, lines
+            "SELECT id, project, kind, start, end, count, container, exit_code, oom, read, before, lines
              FROM incidents WHERE id = ?",
         )?;
         let mut rows = query.query([id])?;
@@ -337,7 +348,8 @@ impl Store {
         db.execute("DELETE FROM minutes WHERE at < ?", [now - KEEP_MINUTES])?;
         db.execute(
             "DELETE FROM incidents WHERE start < ?
-                OR id NOT IN (SELECT id FROM incidents ORDER BY start DESC, id DESC LIMIT ?)",
+                OR id IN (SELECT id FROM (SELECT id, row_number() OVER
+                    (PARTITION BY project ORDER BY start DESC, id DESC) AS place FROM incidents) WHERE place > ?)",
             params![now - KEEP_INCIDENTS, MAX_INCIDENTS],
         )?;
         db.execute("DELETE FROM sessions WHERE created <= ?", [now - SESSION_LIFE])?;
@@ -369,6 +381,13 @@ CREATE TABLE sessions (hash BLOB PRIMARY KEY, created INTEGER NOT NULL) WITHOUT 
 PRAGMA user_version = 1;
 COMMIT;";
 
+/// new files run this too, they start at version 1
+const ADD_READ: &str = "
+BEGIN;
+ALTER TABLE incidents ADD COLUMN read INTEGER NOT NULL DEFAULT 0;
+PRAGMA user_version = 2;
+COMMIT;";
+
 fn no_room(error: &StoreError) -> bool {
     use ErrorCode::{CannotOpen, DiskFull, ReadOnly, SystemIoFailure};
     let code = error.downcast_ref::<rusqlite::Error>().and_then(rusqlite::Error::sqlite_error_code);
@@ -391,8 +410,9 @@ fn incident(row: &Row) -> Result<Incident> {
         container: row.get(6)?,
         exit_code: row.get(7)?,
         oom: row.get(8)?,
-        before: from_cbor(row.get(9)?)?,
-        lines: from_cbor(row.get(10)?)?,
+        read: row.get(9)?,
+        before: from_cbor(row.get(10)?)?,
+        lines: from_cbor(row.get(11)?)?,
     })
 }
 
@@ -438,6 +458,7 @@ mod tests {
             container: Some("web".into()),
             exit_code: Some(137),
             oom: true,
+            read: false,
             before: vec![minute(start - 60_000, Some(90)), minute(start, None)],
             lines: vec![LogLine { at: start, container: "web".into(), err: true, text: "oh nö".into(), cut: false }],
         }
@@ -469,6 +490,37 @@ mod tests {
     }
 
     #[test]
+    fn a_read_incident_stays_read() {
+        let (dir, store) = open();
+        for id in [NOW, NOW + 1] {
+            store.save_incident(&incident(id, id)).unwrap();
+        }
+        store.mark_read(NOW).unwrap();
+        // a crash loop saves the same incident again
+        store.save_incident(&Incident { count: 2, ..incident(NOW, NOW) }).unwrap();
+        drop(store);
+        let store = Store::open(&dir.path().join("data")).unwrap();
+        let read: Vec<_> = store.incidents(&incident(1, 1).project).unwrap().iter().map(|i| (i.id, i.read)).collect();
+        assert_eq!(read, [(NOW + 1, false), (NOW, true)]);
+        assert!(store.incident(NOW).unwrap().unwrap().read);
+    }
+
+    #[test]
+    fn a_file_from_before_read_incidents_is_brought_up_to_date() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Connection::open(dir.path().join("blups.db")).unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        db.execute("INSERT INTO incidents (id, project, kind, start, count, oom) VALUES (7, 'gitea', 0, 1, 1, 0)", [])
+            .unwrap();
+        drop(db);
+        for _ in 0..2 {
+            let store = Store::open(dir.path()).unwrap();
+            let found = store.incidents("gitea").unwrap();
+            assert_eq!((found.len(), found[0].id, found[0].read), (1, 7, false));
+        }
+    }
+
+    #[test]
     fn incidents_left_open_are_closed_on_the_next_start() {
         let (dir, store) = open();
         store.save_incident(&incident(NOW, NOW)).unwrap();
@@ -494,12 +546,18 @@ mod tests {
         assert_eq!(store.minutes("gitea", 0).unwrap(), [minute(NOW - 6 * DAY, None)]);
         assert_eq!((store.incident(1).unwrap(), store.incident(2).unwrap().is_some()), (None, true));
 
+        store.save_incident(&Incident { project: "quiet".into(), ..incident(3, NOW - 13 * DAY) }).unwrap();
         for n in 0..205 {
             store.save_incident(&incident(1000 + n, NOW - 1000 + n)).unwrap();
         }
         store.tidy(NOW).unwrap();
         let kept = store.incidents(&incident(1, 1).project).unwrap();
-        assert_eq!((kept.len(), kept[0].id, kept[199].id), (200, 1204, 1005));
+        assert_eq!((kept.len(), kept[0].id, kept[49].id), (50, 1204, 1155));
+        assert_eq!(
+            store.incidents("quiet").unwrap().len(),
+            1,
+            "a project that keeps crashing takes nothing from others"
+        );
     }
 
     #[test]

@@ -40,6 +40,7 @@ export const container = (name: string, more: Partial<ContainerNow> = {}): Conta
   state: 'running',
   exitCode: null,
   logDriver: 'json-file',
+  started: null,
   ...more,
 })
 
@@ -47,8 +48,8 @@ export const snapshot = (projects: ProjectNow[], more: Partial<Snapshot> = {}): 
   at: 1,
   dockerOk: true,
   memKnown: true,
-  headline: "everyone's comfy.",
-  host: { memTotal: 4e9, memAvailable: 2e9, cpuPct: 12, diskPct: 61 },
+  headline: "no problems detected.",
+  host: { memTotal: 4e9, memAvailable: 2e9, cpuPct: 12, diskPct: 61, booted: null },
   systemMem: 340e6,
   projects,
   ...more,
@@ -77,7 +78,7 @@ export class FakeSocket extends EventTarget {
   }
 }
 
-// mocks `fetch` and records the calls
+// mocks `fetch` and records the calls. promises answer when they resolve
 export function serve(routes: Record<string, unknown>) {
   const asked: { route: string; body: unknown }[] = []
   FakeSocket.all = []
@@ -85,12 +86,18 @@ export function serve(routes: Record<string, unknown>) {
   vi.stubGlobal('fetch', async (path: string, init: RequestInit = {}) => {
     const route = `${init.method ?? 'GET'} ${path}`
     asked.push({ route, body: init.body ? JSON.parse(init.body as string) : undefined })
-    const answer = routes[route]
+    const answer = await routes[route]
     if (answer === undefined) throw new TypeError('failed to fetch')
     if (answer instanceof Response) return answer.clone()
     return Response.json(answer)
   })
   return asked
+}
+
+export function later() {
+  let resolve!: (answer: unknown) => void
+  const promise = new Promise((done) => (resolve = done))
+  return { promise, resolve }
 }
 
 export const refuse = (status: number, error: string) => Response.json({ error }, { status })

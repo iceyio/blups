@@ -37,6 +37,7 @@ pub enum Input {
     Host(Host),
     Checked {
         project: String,
+        url: String,
         result: Check,
     },
     DockerUp(bool),
@@ -155,6 +156,7 @@ pub struct ContainerNow {
     pub state: RunState,
     pub exit_code: Option<i64>,
     pub log_driver: String,
+    pub started: Option<Ms>,
 }
 
 #[derive(Default)]
@@ -293,7 +295,7 @@ impl World {
                 }
             }
             Input::Host(host) => self.host = host,
-            Input::Checked { project, result } => self.checked(&project, result, &mut out),
+            Input::Checked { project, url, result } => self.checked(&project, url, result, &mut out),
             Input::DockerUp(false) => {
                 if self.frozen.is_none() {
                     let last = self.snapshot(now);
@@ -501,17 +503,22 @@ impl World {
         out.push(Effect::Save(open.incident.clone()));
     }
 
-    fn checked(&mut self, key: &str, check: Check, out: &mut Vec<Effect>) {
+    fn checked(&mut self, key: &str, url: String, check: Check, out: &mut Vec<Effect>) {
         // no answer is expected while docker is down or the project is stopped
         let running = self.containers.values().any(|live| live.project == key && live.running());
+        let paused = self.containers.values().any(|live| live.project == key && live.info.state == RunState::Paused);
         let Some(project) = self.projects.get_mut(key).filter(|_| running && self.frozen.is_none()) else { return };
         let speed = &mut project.speed;
-        if speed.url.as_ref().is_none_or(|(_, guessed)| *guessed != check.guessed) {
+        // url changed while the check was running
+        if speed.url != Some((url, check.guessed)) {
             return;
         }
         let answered = check.ms.filter(|_| check.status.is_some_and(|status| status < 500));
         // traefik sends 404 for unknown hosts, so that doesn't confirm a guess
         let Some(ms) = answered.filter(|_| speed.proven || !check.guessed || check.status != Some(404)) else {
+            if paused {
+                return;
+            }
             if speed.fails == 0 {
                 speed.failing_since = check.at;
             }
@@ -709,6 +716,7 @@ impl World {
                     state: live.info.state,
                     exit_code: live.info.exit_code,
                     log_driver: live.info.log_driver.clone(),
+                    started: live.info.started,
                 })
                 .collect(),
         }
@@ -788,6 +796,7 @@ impl Project {
             container: None,
             exit_code: None,
             oom: false,
+            read: false,
             before: self.recent.iter().filter(|m| m.at < start && m.at >= start - BEFORE).copied().collect(),
             lines: vec![],
         };

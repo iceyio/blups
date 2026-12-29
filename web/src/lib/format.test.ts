@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest'
-import { ago, bytes, clock, seconds } from './format'
+import { bytes, clock, seconds, since } from './format'
 
 test('bytes', () => {
   expect([540_000_000, 1_400_000_000, 0].map(bytes)).toEqual(['540 MB', '1.4 GB', '0 MB'])
@@ -12,11 +12,9 @@ test('clock is in the time zone of the viewer', () => {
   expect(seconds(new Date(2026, 11, 27, 9, 2, 3).getTime())).toBe('09:02:03')
 })
 
-test('ago', () => {
+test('since', () => {
   const now = 1_800_000_000_000
   const minute = 60_000
-  const at = [0, 59_000, minute, 4 * minute, 60 * minute, 25 * 60 * minute, 72 * 60 * minute, -minute]
-  expect(at.map((back) => ago(now - back, now))).toEqual([
-    'just now', 'just now', '1 minute ago', '4 minutes ago', '1 hour ago', '1 day ago', '3 days ago', 'just now',
-  ])
+  const at = [-minute, 59_000, 59 * minute, 60 * minute, 48 * 60 * minute - 1, 48 * 60 * minute]
+  expect(at.map((back) => since(now - back, now))).toEqual(['0 min', '0 min', '59 min', '1 h', '47 h', '2 days'])
 })

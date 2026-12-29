@@ -41,6 +41,15 @@
   .field {
     @apply w-full rounded-xl border-2 border-rim bg-inside px-3 py-1.5;
   }
+  /* don't flash loading text for fast loads */
+  .late {
+    animation: late 1ms 250ms backwards;
+  }
+  @keyframes late {
+    from {
+      visibility: hidden;
+    }
+  }
   .link {
     @apply font-medium underline underline-offset-2;
   }

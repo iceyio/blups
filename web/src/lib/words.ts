@@ -1,6 +1,7 @@
 // all the text about a project
 import type { Check, Incident, Problem, ProjectNow, Speed } from './api'
-import { bytes, clock } from './format'
+import { bytes, clock, since } from './format'
+import type { Alert } from './toasts.svelte'
 
 const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec']
 
@@ -32,9 +33,9 @@ export function ram({ presence, mem }: ProjectNow, known: boolean): string {
 function wrong(problem: Problem, key: string): string | null {
   switch (problem.kind) {
     case 'fellOver':
-      return `${short(problem.container, key)} fell over.`
+      return `${short(problem.container, key)} crashed.`
     case 'nearLimit':
-      return `${short(problem.container, key)} is almost at its memory limit.`
+      return `${short(problem.container, key)} is near its memory limit.`
     case 'unhealthy':
       return `${short(problem.container, key)}'s health check is failing.`
     case 'machineTight':
@@ -44,36 +45,43 @@ function wrong(problem: Problem, key: string): string | null {
   }
 }
 
-export function facts(project: ProjectNow, now: number, known = true): string {
-  const { key, presence, wasMem, problems } = project
-  const said: string[] = []
-  if (presence === 'running' && known) {
-    const before = wasMem ? `, up from ${bytes(wasMem[1])} at ${when(wasMem[0], now)}` : ''
-    said.push(`${bytes(project.mem)}${before}.`)
+export type Stat = { label: string; value: string; normal: string | null; bad: boolean }
+
+export function stats({ presence, mem, wasMem, speed, containers }: ProjectNow, now: number, known = true): Stat[] {
+  if (presence !== 'running') return []
+  const { state, ms, usual } = speed
+  const slow = state === 'slow'
+  const said: Stat[] = []
+  if (known) said.push({ label: 'ram', value: bytes(mem), normal: wasMem && bytes(wasMem[1]), bad: wasMem !== null })
+  if (state === 'down') said.push({ label: 'response', value: 'down', normal: null, bad: true })
+  else if (ms !== null && state !== 'noUrl' && state !== 'unproven') {
+    said.push({ label: 'response', value: `${ms} ms`, normal: slow ? `${usual} ms` : null, bad: slow })
   }
-  if (presence === 'stopped') said.push('stopped.')
-  if (presence === 'running') {
-    const { state, ms, usual } = project.speed
-    if (state === 'down') said.push('its url is not answering.')
-    else if (ms !== null && state === 'learning') said.push(`${ms} ms, still learning what's normal.`)
-    else if (ms !== null && (state === 'fine' || state === 'slow')) said.push(`${ms} ms, usually ${usual}.`)
-  }
-  said.push(...problems.map((problem) => wrong(problem, key)).filter((words) => words !== null))
-  return said.join(' ')
+  // latest start, so restart loops are visible
+  const starts = containers.flatMap(({ state, started }) => (state === 'running' && started !== null ? [started] : []))
+  if (starts.length) said.push({ label: 'uptime', value: since(Math.max(...starts), now), normal: null, bad: false })
+  return said
+}
+
+export function facts({ key, presence, problems }: ProjectNow): string[] {
+  const said = problems.map((problem) => wrong(problem, key)).filter((words) => words !== null)
+  return presence === 'stopped' ? ['stopped.', ...said] : said
+}
+
+const BEGAN = { slow: 'responses got slow', ramJump: 'ram use went above normal', notAnswering: 'stopped responding' }
+
+export function news({ project, kind, container }: Alert): string {
+  if (kind !== 'crash') return BEGAN[kind]
+  return container ? `${short(container, project.key)} crashed` : 'crashed'
 }
 
 function crash({ exitCode, oom }: Incident): string {
   if (oom) return 'ran out of memory'
-  return exitCode === null ? 'fell over' : `exited with code ${exitCode}`
+  return exitCode === null ? 'crashed' : `exited with code ${exitCode}`
 }
 
 export function mark(incident: Incident, now: number): string {
-  const what = {
-    crash: crash(incident),
-    slow: 'this is where it got slow',
-    ramJump: 'this is where it started eating',
-    notAnswering: 'this is where it stopped answering',
-  }[incident.kind]
+  const what = incident.kind === 'crash' ? crash(incident) : BEGAN[incident.kind]
   return `${when(incident.start, now)}, ${what}`
 }
 
@@ -84,8 +92,8 @@ export function trouble(incident: Incident, now: number): string {
     const who = container === null ? '' : `${short(container, project)} `
     return `${at}, ${who}${crash(incident)}${count > 1 ? `, ${count} times` : ''}`
   }
-  const what = { slow: 'got slow', ramJump: 'started eating', notAnswering: 'stopped answering' }[kind]
-  if (end === null) return `${at}, ${what}, still going`
+  const what = { slow: 'slow responses', ramJump: 'high ram use', notAnswering: 'not responding' }[kind]
+  if (end === null) return `${at}, ${what}, ongoing`
   const minutes = Math.floor((end - start) / 60_000)
   const [amount, unit] = minutes < 120 ? [minutes, 'minute'] : [Math.floor(minutes / 60), 'hour']
   return `${at}, ${what} for ${amount < 1 ? 'less than a minute' : `${amount} ${unit}${amount === 1 ? '' : 's'}`}`

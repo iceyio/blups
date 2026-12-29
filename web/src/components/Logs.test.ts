@@ -3,7 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { tick } from 'svelte'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import type { LogLine } from '../lib/api'
-import { FakeSocket, serve } from '../lib/testing'
+import { FakeSocket, later, serve } from '../lib/testing'
 import Logs from './Logs.svelte'
 
 const MARKER = 1_800_000_000_000
@@ -28,8 +28,8 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-const open = async (props: { marker?: { at: number; text: string } | null; saved?: LogLine[] } = {}) => {
-  const all = { of: 'gitea', marker: null, onempty: vi.fn(), ...props }
+const open = async (props: { marker?: { at: number; text: string } | null; saved?: () => Promise<LogLine[]>; gone?: boolean } = {}) => {
+  const all = { of: 'gitea', marker: null, jump: !!props.marker, ...props }
   const { rerender } = render(Logs, all)
   await vi.waitFor(() => expect(screen.getByRole('log').getAttribute('aria-busy')).toBe('false'))
   await tick()
@@ -57,11 +57,30 @@ test('without a marker: the last lines, at the bottom', async () => {
 test('with a marker: the lines around it, at the marker', async () => {
   const lines = [...many(50, MARKER - 60_000), line(MARKER, 'GET /products 200 811ms'), ...many(100, MARKER + 5)]
   serve({ [`GET /api/projects/gitea/logs?around=${MARKER}`]: { lines, unreadable: [], more: false } })
-  await open({ marker: { at: MARKER, text: '14:02, this is where it got slow' } })
-  expect(texts().slice(49, 52)).toEqual([`line ${MARKER - 60_000 + 49}`, '14:02, this is where it got slow', 'GET /products 200 811ms'])
+  await open({ marker: { at: MARKER, text: '14:02, responses got slow' } })
+  expect(texts().slice(49, 52)).toEqual([`line ${MARKER - 60_000 + 49}`, '14:02, responses got slow', 'GET /products 200 811ms'])
   const mark = 50 * 20
   expect(list.scrollTop).toBeLessThan(mark)
   expect(list.scrollTop + 200).toBeGreaterThan(mark)
+})
+
+test('while loading it says so, without an alert that has no lines around it', async () => {
+  const { promise, resolve } = later()
+  serve({ 'GET /api/projects/gitea/logs': promise })
+  render(Logs, { of: 'gitea', marker: { at: MARKER, text: '01:41, ram use went above normal' }, several: true })
+  await tick()
+  const log = screen.getByRole('log')
+  expect([log.getAttribute('aria-busy'), log.children.length, !!screen.getByText('loading logs')]).toEqual(['true', 0, true])
+  expect(screen.getByRole('button', { name: 'show all' }), 'its place is taken from the start').toBeTruthy()
+  resolve({ lines: [line(MARKER - 1, 'before'), line(MARKER + 1, 'after', { container: 'gitea-db-1' })], unreadable: [], more: false })
+  await vi.waitFor(() => expect([...log.children].map(textOf)).toEqual(['before', '01:41, ram use went above normal', 'after']))
+  expect(screen.queryByText('loading logs')).toBeNull()
+})
+
+test('logs that failed to load show no alert either', async () => {
+  serve({})
+  await open({ marker: { at: MARKER, text: 'here' } })
+  expect([!!screen.getByRole('alert'), screen.queryByText('here')]).toEqual([true, null])
 })
 
 test('a busy log with an old marker goes on page by page', async () => {
@@ -76,13 +95,13 @@ test('a busy log with an old marker goes on page by page', async () => {
   await open({ marker: { at: MARKER, text: 'here' } })
   expect([list.children.length, FakeSocket.all.length], 'nothing is live while lines are missing').toEqual([1001, 0])
   const place = list.scrollTop
-  await userEvent.click(screen.getByRole('button', { name: 'newer lines' }))
+  await userEvent.click(screen.getByRole('button', { name: 'load newer logs' }))
   await vi.waitFor(() => expect(list.children.length).toBe(2000))
-  expect([list.scrollTop, FakeSocket.all.length, !!screen.getByRole('button', { name: 'show the newest' })]).toEqual([place, 0, true])
+  expect([list.scrollTop, FakeSocket.all.length, !!screen.getByRole('button', { name: 'latest' })]).toEqual([place, 0, true])
   // reaching the end loads more too
   await scrollTo(list.scrollHeight - 200)
   await vi.waitFor(() => expect(list.children.length).toBe(2005))
-  expect([asked.length, screen.queryByRole('button', { name: 'newer lines' })]).toEqual([4, null])
+  expect([asked.length, screen.queryByRole('button', { name: 'load newer logs' })]).toEqual([4, null])
   expect(String(FakeSocket.all[0].url)).toContain(`from=${MARKER + 1503}`)
 })
 
@@ -139,6 +158,19 @@ test('new lines keep the view when the reader has scrolled up', async () => {
   expect(list.scrollTop).toBe(600)
 })
 
+test('a way back to the last line, from more than a screen away', async () => {
+  serve({ 'GET /api/projects/gitea/logs': { lines: many(100, 1000), unreadable: [] } })
+  await open()
+  const latest = () => screen.queryByRole('button', { name: 'latest' })
+  await scrollTo(1650)
+  expect(latest()).toBeNull()
+  await scrollTo(1000)
+  await userEvent.click(latest()!)
+  expect([atBottom(), latest(), document.activeElement, FakeSocket.all.length]).toEqual([true, null, list, 1])
+  FakeSocket.all[0].say([line(1100, 'new')])
+  await vi.waitFor(() => expect([texts().at(-1), atBottom()], 'it follows again').toEqual(['new', true]))
+})
+
 test('the top loads older lines and keeps the place', async () => {
   const asked = serve({
     'GET /api/projects/gitea/logs': { lines: many(200, 1000), unreadable: [] },
@@ -157,6 +189,18 @@ test('the top loads older lines and keeps the place', async () => {
   expect([asked.length, texts().length], 'there is nothing older').toEqual([3, 250])
 })
 
+test('more lines in one millisecond than fit in an answer do not hide the older ones', async () => {
+  const burst = Array.from({ length: 200 }, (_, n) => line(5000, `burst ${n}`))
+  serve({
+    'GET /api/projects/gitea/logs': { lines: burst, unreadable: [] },
+    'GET /api/projects/gitea/logs?before=5001': { lines: burst, unreadable: [] },
+    'GET /api/projects/gitea/logs?before=5000': { lines: many(50, 1000), unreadable: [] },
+  })
+  await open()
+  await scrollTo(0)
+  await vi.waitFor(() => expect([texts().length, texts()[0]]).toEqual([250, 'line 1000']))
+})
+
 // 5000 rows are slow in jsdom
 test('at most 5,000 lines are kept', { timeout: 30_000 }, async () => {
   serve({
@@ -172,22 +216,25 @@ test('at most 5,000 lines are kept', { timeout: 30_000 }, async () => {
   await vi.waitFor(() => expect(FakeSocket.all[0].closed).toBe(true))
   await tick()
   expect(ends()).toEqual([5000, 'line 1100', 'line 6099'])
-  await userEvent.click(screen.getByRole('button', { name: 'newer lines' }))
+  await userEvent.click(screen.getByRole('button', { name: 'load newer logs' }))
   await vi.waitFor(() => expect([...ends(), list.scrollTop]).toEqual([5000, 'line 1101', 'newest', 980]))
-  await userEvent.click(screen.getByRole('button', { name: 'show the newest' }))
+  await userEvent.click(screen.getByRole('button', { name: 'latest' }))
   await vi.waitFor(() => expect(ends()).toEqual([200, 'line 1000', 'line 1199']))
   expect(FakeSocket.all.length).toBe(2)
 })
+
+// jsdom can't open the menu, e2e covers that
+const show = (name: string) => userEvent.click(screen.getByRole('button', { name, hidden: true }))
 
 test('the container filter', async () => {
   const lines = [line(1, 'one'), line(2, 'two', { container: 'gitea-db-1' }), line(3, 'three')]
   serve({ 'GET /api/projects/gitea/logs': { lines, unreadable: [] } })
   await open({ marker: null })
-  await userEvent.selectOptions(screen.getByRole('combobox', { name: 'show' }), 'db')
-  expect(texts()).toEqual(['two'])
+  await show('db')
+  expect([texts(), !!screen.getByRole('button', { name: 'show db' })]).toEqual([['two'], true])
   FakeSocket.all[0].say([line(4, 'four'), line(5, 'five', { container: 'gitea-db-1' })])
   await vi.waitFor(() => expect(texts()).toEqual(['two', 'five']))
-  await userEvent.selectOptions(screen.getByRole('combobox', { name: 'show' }), 'everything')
+  await show('all')
   expect(texts()).toEqual(['one', 'two', 'three', 'four', 'five'])
 })
 
@@ -206,14 +253,12 @@ test('unreadable logs, failures and nothing at all', async () => {
     'GET /api/projects/gitea/logs': { lines: [], unreadable: [{ container: 'gitea-web-1', driver: 'syslog' }] },
   }
   serve(routes)
-  const { props } = await open()
+  await open()
   expect(screen.getByText("docker can't read logs from web (driver: syslog).")).toBeTruthy()
-  expect(props.onempty).not.toHaveBeenCalled()
   cleanup()
   routes['GET /api/projects/gitea/logs'] = { lines: [], unreadable: [] }
-  const second = await open()
+  await open()
   expect(screen.getByText('no log lines yet.')).toBeTruthy()
-  expect(second.props.onempty).toHaveBeenCalledTimes(1)
   cleanup()
   delete routes['GET /api/projects/gitea/logs']
   await open()
@@ -223,9 +268,16 @@ test('unreadable logs, failures and nothing at all', async () => {
   await vi.waitFor(() => expect(texts()).toEqual(['back']))
 })
 
-test('saved lines need no server', async () => {
+test('saved lines fill in what docker no longer has', async () => {
+  serve({ 'GET /api/projects/gitea/logs?around=2': { lines: [line(5, 'five'), line(6, 'six')], unreadable: [], more: false } })
+  await open({ saved: async () => [line(1, 'one'), line(5, 'five')], marker: { at: 2, text: 'crashed' } })
+  expect(texts()).toEqual(['one', 'crashed', 'five', 'six'])
+  expect(String(FakeSocket.all[0].url)).toContain('from=6')
+})
+
+test('of a removed project there are only saved lines', async () => {
   const asked = serve({})
-  await open({ saved: [line(1, 'last words')], marker: { at: 2, text: 'exited with code 1' } })
+  await open({ gone: true, saved: async () => [line(1, 'last words')], marker: { at: 2, text: 'exited with code 1' } })
   expect(texts()).toEqual(['last words', 'exited with code 1'])
   expect([asked.length, FakeSocket.all.length]).toEqual([0, 0])
 })
@@ -254,4 +306,34 @@ test('closing it at any moment of loading is no error', async () => {
   }
   await new Promise((resolve) => setTimeout(resolve, 20))
   expect(document.querySelector('[role=log]')).toBeNull()
+})
+
+test('a scroll that is reported after closing does nothing', async () => {
+  serve({ 'GET /api/projects/gitea/logs': { lines: many(200, 1000), unreadable: [] } })
+  await open()
+  const errors = vi.fn((event: ErrorEvent) => event.preventDefault())
+  window.addEventListener('error', errors)
+  const closing = list
+  cleanup()
+  closing.dispatchEvent(new Event('scroll'))
+  window.removeEventListener('error', errors)
+  expect(errors).not.toHaveBeenCalled()
+})
+
+test('older logs have a button only where scrolling cannot load them', async () => {
+  const asked = serve({ 'GET /api/projects/gitea/logs': { lines: many(200, 1000), unreadable: [] } })
+  const older = () => screen.queryByRole('button', { name: 'load older logs' })
+  await open()
+  expect(older()).toBeNull()
+  await scrollTo(0)
+  await vi.waitFor(() => expect(older()).toBeTruthy())
+  cleanup()
+  serve({
+    'GET /api/projects/gitea/logs': { lines: [line(9, 'nine')], unreadable: [] },
+    'GET /api/projects/gitea/logs?before=10': { lines: [line(8, 'eight')], unreadable: [] },
+  })
+  await open()
+  await userEvent.click(older()!)
+  await vi.waitFor(() => expect(texts()).toEqual(['eight', 'nine']))
+  expect(asked.length).toBe(2)
 })

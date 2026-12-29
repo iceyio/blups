@@ -520,7 +520,7 @@ async fn run_checks(shared: Arc<Shared>, snapshots: watch::Receiver<Arc<Snapshot
             let guessed = p.speed.guessed;
             tokio::spawn(async move {
                 let result = check(&shared.client, &url, guessed).await;
-                shared.send(Input::Checked { project, result });
+                shared.send(Input::Checked { project, url, result });
             });
         }
         next = due;
@@ -657,7 +657,7 @@ impl Handle {
         self.shared.send(Input::Settings { project: project.to_string(), settings: colored });
         let Some(url) = settings.url.filter(|url| old.url.as_ref() != Some(url)) else { return Ok(None) };
         let result = check(&self.shared.client, &url, false).await;
-        self.shared.send(Input::Checked { project: project.to_string(), result });
+        self.shared.send(Input::Checked { project: project.to_string(), url, result });
         Ok(Some(result))
     }
 

@@ -86,7 +86,7 @@ async fn projects_and_numbers_arrive() {
     let setup = setup(vec![one, FakeContainer::new("gitea", "db"), FakeContainer::new("discourse", "web")]).await;
     let snapshot = setup.until("ram", |s| s.projects.iter().any(|p| p.key == "gitea" && p.mem == 350_000_000)).await;
     assert!(snapshot.docker_ok && snapshot.host.mem_total > 0);
-    assert_eq!(snapshot.headline, "everyone's comfy.");
+    assert_eq!(snapshot.headline, "no problems detected.");
     assert_ne!(snapshot.projects[0].color, snapshot.projects[1].color);
     setup.fake.run(FakeContainer::new("new", "web"));
     // shows up right away, not at the next 15s reading

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from 'svelte'
+  import { tick, untrack } from 'svelte'
   import Elsewhere from './components/Elsewhere.svelte'
   import Entry from './components/Entry.svelte'
   import Headline from './components/Headline.svelte'
@@ -7,8 +7,11 @@
   import Panel from './components/Panel.svelte'
   import ProjectList from './components/ProjectList.svelte'
   import Settings from './components/Settings.svelte'
-  import { api, type Elsewhere as Other, type Session } from './lib/api'
+  import Toasts from './components/Toasts.svelte'
+  import { api, type Elsewhere as Other, type Session, type Snapshot } from './lib/api'
   import { live } from './lib/live.svelte'
+  import { type Alert, begun, toasts } from './lib/toasts.svelte'
+  import { news } from './lib/words'
 
   let session = $state<Session | null>(null)
   let unreachable = $state(false)
@@ -17,6 +20,7 @@
   let settings = $state(false)
   let list = $state<ProjectList>()
   let panel = $state<HTMLElement>()
+  let view = $state<Panel>()
 
   const snapshot = $derived(live.snapshot)
   const project = $derived(snapshot?.projects.find(({ key }) => key === selected) ?? null)
@@ -43,7 +47,8 @@
     try {
       await api.logout()
       session = 'login'
-    } catch {
+    } catch (failed) {
+      toasts.add((failed as Error).message)
       check()
     }
   }
@@ -52,7 +57,19 @@
   const recheck = () => session === 'setup' && check()
 
   $effect(() => {
-    if (session === 'ok') return live.start(check)
+    if (session !== 'ok') return
+    const stop = live.start(check)
+    return () => {
+      stop()
+      toasts.clear()
+    }
+  })
+
+  // don't notify for alerts that were already there
+  let before: Snapshot | null = null
+  $effect(() => {
+    if (before && snapshot) for (const alert of begun(before, snapshot)) untrack(() => toasts.add(news(alert), alert))
+    before = snapshot
   })
 
   const lookElsewhere = () => api.elsewhere().then((found) => (elsewhere = found), () => {})
@@ -82,6 +99,21 @@
     }
   }
 
+  async function openAlert(alert: Alert) {
+    await choose(alert.project.key)
+    await view?.open(alert)
+  }
+
+  // a text selection can end outside the panel, that's not a click on the background
+  let away = false
+  const onNothing = ({ target }: Event) => !(target as Element).closest?.('[data-keeps], a, button, dialog, [popover]')
+  function press(event: PointerEvent) {
+    // jellies prevent the event. with a menu open, a click only closes it
+    const menu = [...document.querySelectorAll<HTMLElement>('[popover]')].some((one) => one.matches(':popover-open'))
+    away = !event.defaultPrevented && !menu && onNothing(event)
+  }
+  const click = (event: MouseEvent) => away && onNothing(event) && choose(null)
+
   async function back() {
     const was = selected
     await choose(null)
@@ -94,13 +126,13 @@
   }
 
   async function unhide(key: string) {
-    await api.change(key, { hidden: false }).catch(() => {})
+    await api.change(key, { hidden: false }).catch((failed: Error) => toasts.add(failed.message))
     lookElsewhere()
   }
 </script>
 
 <!-- back/forward and typed urls -->
-<svelte:window onpopstate={() => (selected = fromAddress())} onfocus={recheck} />
+<svelte:window onpopstate={() => (selected = fromAddress())} onfocus={recheck} onpointerdown={press} onclick={click} />
 
 {#if unreachable || !live.connected}
   <p role="status" class="fixed inset-x-0 top-0 z-10 bg-mark px-4 py-1.5 text-center font-medium text-mark-ink">
@@ -114,9 +146,9 @@
       class="mx-auto grid max-w-400 grid-cols-[minmax(0,1fr)] gap-x-14 gap-y-5 px-4 py-4.5 wide:h-dvh wide:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)] wide:grid-rows-[auto_minmax(0,1fr)] wide:gap-y-0 wide:px-11 wide:pt-6.5 wide:pb-7.5"
     >
       <div class="wide:col-start-2">
-        <Headline text={snapshot.headline} host={snapshot.host} onsettings={() => (settings = true)} onlogout={leave} />
+        <Headline text={snapshot.headline} host={snapshot.host} now={snapshot.at} onsettings={() => (settings = true)} onlogout={leave} />
         {#if !snapshot.dockerOk}
-          <p class="mb-3">is docker running, and may blups use its socket? it keeps trying.</p>
+          <p class="mb-3">can't reach docker. is it running, and may blups use its socket? it keeps trying.</p>
         {:else if !snapshot.memKnown}
           <p class="mb-3">
             docker has no memory numbers, because memory accounting is off on this machine.
@@ -128,9 +160,10 @@
         <Jar {snapshot} {selected} onboop={choose} onlittle={showLittle} />
       </div>
       {#if selected !== null && (project || gone)}
-        <div bind:this={panel} class="scroll-mt-4 wide:col-start-2 wide:min-h-0">
+        <div bind:this={panel} data-keeps class="scroll-mt-4 wide:col-start-2 wide:min-h-0">
           {#key selected}
             <Panel
+              bind:this={view}
               of={selected}
               name={project?.name ?? gone!.name}
               {project}
@@ -149,6 +182,7 @@
         </div>
       {/if}
     </main>
+    <Toasts onopen={openAlert} />
     {#if settings}<Settings onclose={() => (settings = false)} />{/if}
   {/if}
 {:else if session}

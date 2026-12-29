@@ -53,6 +53,7 @@ async fn it_starts_and_the_owner_can_log_in() {
         container: None,
         exit_code: None,
         oom: false,
+        read: false,
         before: vec![],
         lines: vec![],
     };

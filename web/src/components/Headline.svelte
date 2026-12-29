@@ -1,10 +1,10 @@
 <script lang="ts">
   import type { Host } from '../lib/api'
-  import { bytes } from '../lib/format'
+  import { bytes, since } from '../lib/format'
   import Menu from './Menu.svelte'
 
-  type Props = { text: string; host: Host; onsettings: () => void; onlogout: () => void }
-  let { text, host, onsettings, onlogout }: Props = $props()
+  type Props = { text: string; host: Host; now: number; onsettings: () => void; onlogout: () => void }
+  let { text, host, now, onsettings, onlogout }: Props = $props()
 
   const used = $derived(host.memTotal - host.memAvailable)
   // "2.7 of 4 gb" if the unit is the same
@@ -15,11 +15,11 @@
   })
 </script>
 
-<header>
+<header class="mb-4">
   <div class="flex flex-wrap items-center gap-x-4">
-    <span class="text-2xl font-semibold">blups</span>
+    <h1 class="text-2xl font-semibold">blups</h1>
     <!-- own line on phones -->
-    <span class="order-last basis-full text-soft wide:order-none wide:ml-auto wide:basis-auto">ram {ram}, cpu {Math.round(host.cpuPct)}%, disk {Math.round(host.diskPct)}%</span>
+    <span class="order-last basis-full text-soft wide:order-none wide:ml-auto wide:basis-auto">ram {ram}, cpu {Math.round(host.cpuPct)}%, disk {Math.round(host.diskPct)}%{host.booted === null ? '' : `, up ${since(host.booted, now)}`}</span>
     <Menu label="menu" class="-mr-3 ml-auto grid size-9.5 flex-none place-content-center rounded-full hover:bg-inside/60 wide:ml-0">
       {#snippet button()}
         <svg viewBox="0 0 24 24" aria-hidden="true" class="size-6 fill-none stroke-ink" stroke-linecap="round">
@@ -33,7 +33,6 @@
       {/snippet}
     </Menu>
   </div>
-  <div aria-live="polite">
-    <h1 class="mt-6 mb-6 text-[clamp(28px,3vw,40px)] leading-[1.1] font-semibold text-balance">{text}</h1>
-  </div>
+  <!-- for screen readers, everyone else sees the jar -->
+  <p aria-live="polite" class="sr-only">{text}</p>
 </header>

@@ -84,7 +84,9 @@ impl Sim {
 
     fn check(&mut self, project: &str, ms: Option<u32>, status: u16, guessed: bool) {
         let result = Check { at: self.now, ms, status: ms.map(|_| status), guessed };
-        self.send(Input::Checked { project: project.into(), result });
+        let known = self.all().into_iter().find(|p| p.key == project).map(|p| p.speed);
+        let url = known.and_then(|speed| speed.url.or(speed.guess)).unwrap_or_default();
+        self.send(Input::Checked { project: project.into(), url, result });
     }
 
     fn wait(&mut self, time: Ms) {
@@ -275,7 +277,7 @@ fn tight_names_the_largest() {
         (vec![Problem::MachineTight], Face::Stuffed)
     );
     assert_eq!(sim.project("discourse").problems, []);
-    assert_eq!(sim.world.snapshot(T).headline, "it's getting tight. gitea has over half the space.");
+    assert_eq!(sim.world.snapshot(T).headline, "low memory. gitea is using over half of the ram.");
 }
 
 #[test]
@@ -369,7 +371,7 @@ fn a_crash_is_noticed_and_a_stop_is_not() {
     sim.event("a", Action::Die { exit_code: 137 });
     let gitea = sim.project("gitea");
     assert_eq!((gitea.presence, gitea.face, gitea.problems), (Presence::Fallen, Face::FellOver, vec![fell("gitea-a")]));
-    assert_eq!(sim.world.snapshot(sim.now).headline, "gitea just fell over.");
+    assert_eq!(sim.world.snapshot(sim.now).headline, "gitea crashed just now.");
     let saved = &sim.saves()[0];
     assert_eq!((saved.kind, saved.start, saved.exit_code, saved.oom), (Kind::Crash, T, Some(137), true));
     assert_eq!((saved.project.as_str(), saved.container.as_deref()), ("gitea", Some("gitea-a")));
@@ -567,6 +569,22 @@ fn a_stopped_project_owes_no_answer() {
 }
 
 #[test]
+fn a_paused_project_owes_no_answer() {
+    let mut sim = Sim::with(&[gitea(), container("db", "gitea")]);
+    sim.learn("gitea", 90);
+    sim.list(&[Container { state: RunState::Paused, ..gitea() }, container("db", "gitea")]);
+    for _ in 0..3 {
+        sim.wait(30 * SECOND);
+        sim.check("gitea", None, 0, false);
+    }
+    assert_eq!(sim.project("gitea").problems, []);
+    sim.list(&[gitea(), container("db", "gitea")]);
+    sim.check("gitea", None, 0, false);
+    sim.check("gitea", None, 0, false);
+    assert_eq!(sim.project("gitea").problems, [Problem::NotAnswering]);
+}
+
+#[test]
 fn stored_times_are_proof() {
     let mut sim = Sim::with(&[gitea()]);
     sim.send(Input::Usual { project: "gitea".into(), usual: Usual { ms: Some(90), checks: 500 } });
@@ -679,6 +697,19 @@ fn a_new_url_starts_over() {
     sim.check("gitea", Some(5), 200, false);
     sim.send(Input::Settings { project: "gitea".into(), settings });
     assert_eq!(sim.project("gitea").speed.state, SpeedState::Learning);
+}
+
+#[test]
+fn a_late_answer_from_the_old_url_says_nothing_about_the_new_one() {
+    let mut sim = Sim::with(&[gitea()]);
+    let settings = Settings { url: Some("http://typo".into()), ..Default::default() };
+    sim.send(Input::Settings { project: "gitea".into(), settings });
+    let result = Check { at: sim.now, ms: Some(3000), status: Some(200), guessed: false };
+    sim.send(Input::Checked { project: "gitea".into(), url: "http://gitea".into(), result });
+    sim.check("gitea", None, 0, false);
+    sim.check("gitea", None, 0, false);
+    let gitea = sim.project("gitea");
+    assert_eq!((gitea.speed.state, gitea.speed.ms, gitea.problems), (SpeedState::Unproven, None, vec![]));
 }
 
 #[test]

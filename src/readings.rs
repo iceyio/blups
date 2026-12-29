@@ -3,6 +3,7 @@ use std::path::Path;
 
 use serde::Serialize;
 
+use crate::Ms;
 use crate::docker::RawStats;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -39,6 +40,8 @@ pub struct Host {
     pub mem_available: u64,
     pub cpu_pct: f32,
     pub disk_pct: f32,
+    /// boot time, because uptime would change every snapshot
+    pub booted: Option<Ms>,
 }
 
 #[derive(Clone, Copy)]
@@ -76,6 +79,10 @@ pub fn read_host(proc_dir: &Path, data_dir: &Path, prev_cpu: &mut Option<CpuTime
         cpu_pct,
         // same as `df`, root's reserved space is neither used nor free
         disk_pct: used as f32 / (used + disk.f_bavail).max(1) as f32 * 100.0,
+        booted: stat
+            .lines()
+            .find_map(|line| line.strip_prefix("btime ")?.trim().parse::<Ms>().ok())
+            .map(|at| at * 1000),
     })
 }
 
@@ -117,12 +124,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
         write("meminfo", "MemTotal:        4000 kB\nMemFree:          100 kB\nMemAvailable:    1300 kB\n");
-        write("stat", "cpu  100 0 100 700 100 0 0 0 0 0\ncpu0 1 1 1 1\n");
+        write("stat", "cpu  100 0 100 700 100 0 0 0 0 0\ncpu0 1 1 1 1\nbtime 1800000000\n");
         let mut prev = None;
         let first = read_host(dir.path(), dir.path(), &mut prev).unwrap();
         assert_eq!((first.mem_total, first.mem_available, first.cpu_pct), (4_096_000, 1_331_200, 0.0));
+        assert_eq!(first.booted, Some(1_800_000_000_000));
         assert!(first.disk_pct > 0.0 && first.disk_pct <= 100.0);
         write("stat", "cpu  130 0 120 800 150 0 0 0 0 0\n");
-        assert_eq!(read_host(dir.path(), dir.path(), &mut prev).unwrap().cpu_pct, 25.0);
+        let second = read_host(dir.path(), dir.path(), &mut prev).unwrap();
+        assert_eq!((second.cpu_pct, second.booted), (25.0, None));
     }
 }

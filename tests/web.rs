@@ -143,6 +143,7 @@ async fn everything_needs_a_session() {
         (Method::GET, format!("{project}/logs/live")),
         (Method::GET, format!("{project}/incidents")),
         (Method::GET, "/api/incidents/1".into()),
+        (Method::POST, "/api/incidents/1/read".into()),
         (Method::PATCH, project.clone()),
         (Method::POST, format!("{project}/dismiss")),
         (Method::GET, "/api/elsewhere".into()),
@@ -319,6 +320,7 @@ async fn odd_keys() {
         container: None,
         exit_code: Some(1),
         oom: false,
+        read: false,
         before: vec![],
         lines: vec![],
     };
@@ -334,6 +336,9 @@ async fn odd_keys() {
     assert_eq!((&incidents[0]["id"], &incidents[0]["exitCode"]), (&json!(7), &json!(1)));
     assert_eq!(site.json("/api/incidents/7").await["project"], ODD);
     assert_eq!(site.get("/api/incidents/8").await.status(), 404);
+    assert_eq!(incidents[0]["read"], false);
+    assert_eq!(site.post("/api/incidents/7/read", json!({})).await.status(), 204);
+    assert_eq!(site.json(&format!("{project}/incidents")).await[0]["read"], true);
     assert_eq!(site.post(&format!("{project}/dismiss"), json!({})).await.status(), 204);
 
     let mut lines = site.socket(&format!("{project}/logs/live?from=0"), None).await.unwrap();
@@ -373,11 +378,10 @@ async fn logs_around_a_moment_in_a_busy_project() {
     assert_eq!((next["lines"].as_array().unwrap().len(), &next["more"]), (1000, &json!(true)));
     let last = site.json(&format!("/api/projects/busy/logs?from={}", moment + 299_000)).await;
     assert_eq!((last["lines"].as_array().unwrap().len(), &last["more"]), (40, &json!(false)));
-    // nothing older than two minutes before
     let odd = site.json(&format!("/api/projects/{ODD_ENCODED}/logs?around={}", now())).await;
     assert_eq!((odd["lines"].as_array().unwrap().len(), &odd["more"]), (3, &json!(false)));
     let later = site.json(&format!("/api/projects/{ODD_ENCODED}/logs?around={}", now() + 180_000)).await;
-    assert_eq!(later["lines"].as_array().unwrap().len(), 0);
+    assert_eq!(later["lines"].as_array().unwrap().len(), 3, "the last lines before it, however long ago");
 }
 
 #[tokio::test]
