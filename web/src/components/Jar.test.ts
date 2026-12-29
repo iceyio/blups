@@ -123,7 +123,12 @@ test('a settled jar is quiet', async () => {
   expect(drawn.run()).toBeLessThanOrEqual(421)
   step.mockClear()
   vi.advanceTimersByTime(20_000)
-  expect([drawn.waiting(), step.mock.calls.length], 'blinking moves nothing').toEqual([0, 0])
+  expect([drawn.waiting(), step.mock.calls.length], 'one wobble at a time, and only when frames come').toEqual([1, 0])
+  const before = drawn.find('gitea')
+  expect(drawn.run(), 'a wobble is short').toBeLessThan(60)
+  expect(drawn.find('gitea'), 'and moves nothing').toEqual(before)
+  vi.advanceTimersByTime(3000)
+  expect(drawn.waiting(), 'with a rest after it').toBe(0)
 
   // redraws without starting the loop
   await rerender({ ...props, snapshot: snapshot([{ ...gitea, mem: 1.41e9 }, project('discourse', 2.41e8)]) })

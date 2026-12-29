@@ -1,5 +1,6 @@
 import type { Face, ProjectNow, Snapshot } from '../api'
 import { bytes } from '../format'
+import { type Mood, stretch } from './life'
 import { MIN_AREA, pack } from './pack'
 import { type Body, box, type JarSim, type Jelly, type Point, shape } from './physics'
 
@@ -111,6 +112,7 @@ export function readTheme(element: Element): Theme {
 export const FACES = {
   smile: 'M23 18q7 8 14 0',
   sleepy: 'M7 10q6 6 12 0M41 10q6 6 12 0',
+  shut: 'M8.4 11.5h9.2M42.4 11.5h9.2',
   stuffed: 'M8 5l9 6-9 6M52 5l-9 6 9 6M22 24q4-4 8 0t8 0',
   fellOver: 'M8 6l9 9M17 6l-9 9M43 6l9 9M52 6l-9 9M24 25h12',
 }
@@ -121,7 +123,7 @@ function pathOf(name: keyof typeof FACES): Path2D {
   return path
 }
 
-function drawFace(g: CanvasRenderingContext2D, face: Face, x: number, y: number, width: number, blink: boolean) {
+function drawFace(g: CanvasRenderingContext2D, face: Face, x: number, y: number, width: number, { open, look }: Mood) {
   const eye = (cx: number, cy: number, rx: number, ry: number) => {
     g.beginPath()
     g.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2)
@@ -133,13 +135,18 @@ function drawFace(g: CanvasRenderingContext2D, face: Face, x: number, y: number,
   g.strokeStyle = g.fillStyle
   g.lineWidth = 3.6
   g.lineCap = g.lineJoin = 'round'
+  // the eyes move more than the face
+  g.translate(look * 1.5, 0)
+  const eyes = (ry: number) => [13, 47].forEach((cx) => eye(cx + look * 2.5, 11, 4.6, ry))
   if (face === 'happy') {
-    for (const cx of [13, 47]) eye(cx, 11, 4.6, blink ? 0.8 : 4.6)
+    if (open) eyes(4.6)
+    else g.stroke(pathOf('shut'))
     g.stroke(pathOf('smile'))
-  } else {
-    g.stroke(pathOf(face))
-    if (face === 'sleepy') eye(30, 22, 3.4, 4.4)
-  }
+  } else if (face === 'sleepy') {
+    if (open) eyes(2.6)
+    else g.stroke(pathOf('sleepy'))
+    eye(30, 22, 3.4, 4.4)
+  } else g.stroke(pathOf(face))
   g.restore()
 }
 
@@ -198,7 +205,7 @@ function drawBody(g: CanvasRenderingContext2D, { points }: Body, look: Look, pxP
   g.restore()
 }
 
-function drawLabel(g: CanvasRenderingContext2D, { points }: Body, look: Look, theme: Theme, blink: boolean) {
+function drawLabel(g: CanvasRenderingContext2D, { points }: Body, look: Look, theme: Theme, mood: Mood) {
   const { x, y, area } = shape(points)
   const { left, right, top, bottom } = box(points)
   const size = Math.sqrt(Math.max(area, 1))
@@ -217,7 +224,7 @@ function drawLabel(g: CanvasRenderingContext2D, { points }: Body, look: Look, th
   const height = faceHeight + gap + nameHeight + facts.length * factHeight
   let at = Math.max(top + 6, Math.min(bottom - 6 - height, y - height / 2))
 
-  if (look.face && faceHeight) drawFace(g, look.face, x, at + faceHeight / 2, face, blink)
+  if (look.face && faceHeight) drawFace(g, look.face, x, at + faceHeight / 2, face, mood)
   if (look.face === 'sleepy' && size > 90) {
     for (const [px, across, up] of [[22, 0.75, 0.3], [16, 0.95, 0.38]]) {
       g.font = `600 ${px}px ${theme.font}`
@@ -234,11 +241,26 @@ function drawLabel(g: CanvasRenderingContext2D, { points }: Body, look: Look, th
   for (const fact of facts) write(fact, 500, small, factHeight)
 }
 
-export type Shown = { scene: Scene; snapshot: Snapshot; selected: string | null; blink: boolean }
+// is there room for the "free" text. keeps `was` while moving, so it doesn't flicker
+export function roomy(sim: Pick<JarSim, 'settled' | 'bodies'>, { memTotal, memAvailable }: Snapshot['host'], was: boolean | null): boolean {
+  if (memAvailable <= memTotal * 0.175) return false
+  if (was !== null && !sim.settled) return was
+  return Math.min(...sim.bodies.map(({ points }) => box(points).top)) > (was ? 86 : 96)
+}
 
-export function draw(g: CanvasRenderingContext2D, sim: JarSim, theme: Theme, { scene, snapshot, selected, blink }: Shown) {
+// the idle wobble and its frame
+export type Wobble = { key: string; frame: number }
+export type Shown = {
+  scene: Scene
+  snapshot: Snapshot
+  selected: string | null
+  moods: Map<string, Mood>
+  wobble: Wobble | null
+  room: boolean
+}
+
+export function draw(g: CanvasRenderingContext2D, sim: JarSim, theme: Theme, { scene, snapshot, selected, moods, wobble, room }: Shown) {
   const { width, height, floor } = sim
-  const { memTotal, memAvailable } = snapshot.host
   g.clearRect(0, 0, width, height)
   g.textAlign = 'center'
   g.fillStyle = theme.sand
@@ -248,19 +270,29 @@ export function draw(g: CanvasRenderingContext2D, sim: JarSim, theme: Theme, { s
     g.font = `500 14px ${theme.font}`
     g.fillText(`system, ${bytes(snapshot.systemMem)}`, width / 2, floor + (height - floor) / 2 + 5)
   }
-  const highest = Math.min(...sim.bodies.map(({ points }) => box(points).top))
-  if (memAvailable > memTotal * 0.175 && highest > 96) {
+  if (room) {
     g.font = `600 34px ${theme.font}`
-    g.fillText(bytes(memAvailable), width / 2, 62)
+    g.fillText(bytes(snapshot.host.memAvailable), width / 2, 62)
     g.font = `500 16px ${theme.font}`
     g.fillText('free', width / 2, 84)
   }
-  for (const body of sim.bodies) {
-    const look = scene.looks.get(body.key)
-    if (look) drawBody(g, body, look, scene.pxPerByte, theme, selected !== null && look.keys.includes(selected))
+  // only drawn, moving the real body would push the others around
+  const each = (drawOne: (body: Body, look: Look) => void) => {
+    for (const body of sim.bodies) {
+      const look = scene.looks.get(body.key)
+      if (!look) continue
+      g.save()
+      if (wobble?.key === body.key) {
+        const { left, right, top, bottom } = box(body.points)
+        const tall = stretch(wobble.frame, bottom - top)
+        g.translate((left + right) / 2, bottom)
+        g.scale(1 / tall, tall)
+        g.translate(-(left + right) / 2, -bottom)
+      }
+      drawOne(body, look)
+      g.restore()
+    }
   }
-  for (const body of sim.bodies) {
-    const look = scene.looks.get(body.key)
-    if (look) drawLabel(g, body, look, theme, blink)
-  }
+  each((body, look) => drawBody(g, body, look, scene.pxPerByte, theme, selected !== null && look.keys.includes(selected)))
+  each((body, look) => drawLabel(g, body, look, theme, moods.get(body.key)!))
 }

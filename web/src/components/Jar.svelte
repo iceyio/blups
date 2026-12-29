@@ -2,7 +2,8 @@
   import { untrack } from 'svelte'
   import type { Snapshot } from '../lib/api'
   import { bytes } from '../lib/format'
-  import { arrange, draw, LITTLE, marks, readTheme, type Scene } from '../lib/jar/draw'
+  import { arrange, draw, LITTLE, marks, readTheme, roomy, type Scene, type Wobble } from '../lib/jar/draw'
+  import { BEAT, mood, WOBBLE } from '../lib/jar/life'
   import { JarSim, shape } from '../lib/jar/physics'
   import { theme } from '../lib/theme.svelte'
 
@@ -14,8 +15,8 @@
   }
   let { snapshot, selected, onboop, onlittle }: Props = $props()
 
-  const BLINK_EVERY = 3600
-  const BLINK_FOR = 130
+  // beats between wobbles
+  const rest = () => 25 + Math.random() * 30
   // px before it counts as a drag
   const DRAG_FROM = 7
 
@@ -23,8 +24,12 @@
   let canvas: HTMLCanvasElement
   let sim: JarSim | undefined
   let scene: Scene
-  let paint = (_blink = false) => {}
+  let paint = () => {}
   let frame = 0
+  let beat = 0
+  let wobble: Wobble | null = null
+  let nextWobble = rest()
+  let shown = ''
   let held: { key: string; x: number; y: number; dragging: boolean; chosen: boolean } | null = null
   // last one that wobbled from being selected
   let booped: string | null = null
@@ -35,15 +40,16 @@
   function show() {
     if (!sim || frame) return
     if (stillness.matches) sim.settle()
-    if (sim.settled) paint()
+    if (sim.settled && !wobble) paint()
     else frame = requestAnimationFrame(tick)
   }
 
   function tick() {
     frame = 0
     const moving = sim!.step()
+    if (wobble && ++wobble.frame > WOBBLE) wobble = null
     paint()
-    if (moving) frame = requestAnimationFrame(tick)
+    if (moving || wobble) frame = requestAnimationFrame(tick)
   }
 
   function fill() {
@@ -56,11 +62,36 @@
     show()
   }
 
+  const moods = () =>
+    new Map([...scene.looks].map(([key, { face }]) => [key, mood(face, key, stillness.matches ? null : beat)]))
+
+  function live() {
+    if (!sim || stillness.matches || document.hidden) return
+    beat++
+    if (!sim.settled || wobble) {
+      nextWobble = beat + rest()
+      return // the loop draws it
+    }
+    const able = [...scene.looks].filter(([, { face, outline }]) => face && face !== 'fellOver' && !outline)
+    if (beat < nextWobble || !able.length) {
+      if (JSON.stringify([...moods()]) !== shown) paint()
+      return
+    }
+    wobble = { key: able[Math.floor(Math.random() * able.length)][0], frame: 0 }
+    show()
+  }
+
   $effect(() => {
     const g = canvas.getContext('2d')
     if (!g) return
     let colors = readTheme(canvas)
-    paint = (blink = false) => draw(g, sim!, colors, { scene, snapshot, selected, blink })
+    let room: boolean | null = null
+    paint = () => {
+      room = roomy(sim!, snapshot.host, room)
+      const now = moods()
+      shown = JSON.stringify([...now])
+      draw(g, sim!, colors, { scene, snapshot, selected, moods: now, wobble, room })
+    }
 
     $effect(() => {
       void theme.name
@@ -80,19 +111,14 @@
     // canvas doesn't wait for fonts
     document.fonts?.load(`600 16px ${colors.font}`).then(show, () => {})
 
-    let open: ReturnType<typeof setTimeout>
-    const blinking = setInterval(() => {
-      if (!sim?.settled || stillness.matches || document.hidden) return
-      paint(true)
-      open = setTimeout(() => sim?.settled && paint(), BLINK_FOR)
-    }, BLINK_EVERY)
+    const living = setInterval(live, BEAT)
 
     return () => {
       sizes.disconnect()
-      clearInterval(blinking)
-      clearTimeout(open)
+      clearInterval(living)
       cancelAnimationFrame(frame)
       frame = 0
+      wobble = null
       sim = undefined
     }
   })

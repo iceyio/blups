@@ -12,11 +12,16 @@ const EDGE = 3
 const PASSES = 9
 const GRAVITY = 0.32
 const TOP_SPEED = 14
+// dragging faster than this tunnels through the others
+const DRAG_SPEED = 12
 const EASE = 0.05
 // a step below this speed counts as calm
 const CALM = 0.14
 const CALM_STEPS = 50
 const MOST_STEPS = 420
+const CHECK_EVERY = 10
+// give up here if a full jar never settles
+const MOST_RESCUES = 3
 // ram always changes a bit, ignore anything smaller
 const WORTH_WAKING = 0.03
 
@@ -65,6 +70,23 @@ function contains(points: readonly Point[], x: number, y: number): boolean {
   return inside
 }
 
+const side = (a: Point, b: Point, c: Point) => (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+
+export function tangled(points: readonly Point[]): boolean {
+  const count = points.length
+  for (let i = 0; i < count; i++) {
+    const a = points[i]
+    const b = points[(i + 1) % count]
+    // skip neighbours, they share a point
+    for (let j = i + 2; j < count - (i === 0 ? 1 : 0); j++) {
+      const c = points[j]
+      const d = points[(j + 1) % count]
+      if (side(a, b, c) * side(a, b, d) < 0 && side(c, d, a) * side(c, d, b) < 0) return true
+    }
+  }
+  return false
+}
+
 function hold(p: Point, q: Point, wanted: number, shrink: number, stretch: number) {
   const dx = q.x - p.x
   const dy = q.y - p.y
@@ -80,6 +102,7 @@ export class JarSim {
   #bodies: Moving[] = []
   #steps = 0
   #calm = 0
+  #rescues = 0
   #filled = { width: 0, height: 0 }
   #dragged: { key: string; x: number; y: number } | null = null
 
@@ -150,6 +173,7 @@ export class JarSim {
     }
     if (this.#dragged) return true
     this.#steps++
+    if (this.#steps % CHECK_EVERY === 0) this.#rescue()
     this.#calm = speed < CALM ? this.#calm + 1 : 0
     return true
   }
@@ -188,6 +212,22 @@ export class JarSim {
   }
 
   #wake() {
+    this.#steps = 0
+    this.#calm = 0
+    this.#rescues = 0
+  }
+
+  // stuck jellies can't get out on their own, drop them in again
+  #rescue() {
+    if (this.#rescues === MOST_RESCUES) return
+    const stuck = this.#bodies.find((body) => {
+      if (tangled(body.points)) return true
+      const { x, y } = shape(body.points)
+      return this.#bodies.some((other) => other !== body && other.area >= body.area && contains(other.points, x, y))
+    })
+    if (!stuck) return
+    this.#rescues++
+    this.#drop(stuck)
     this.#steps = 0
     this.#calm = 0
   }
@@ -268,11 +308,17 @@ export class JarSim {
     const body = this.#dragged && this.#find(this.#dragged.key)
     if (!body || !this.#dragged) return
     const middle = shape(body.points)
-    const dx = (this.#dragged.x - middle.x) * 0.12
-    const dy = (this.#dragged.y - middle.y) * 0.12
+    const dx = clamp((this.#dragged.x - middle.x) * 0.12, DRAG_SPEED)
+    const dy = clamp((this.#dragged.y - middle.y) * 0.12, DRAG_SPEED)
+    // replace the velocity, adding to it would keep accelerating
+    const count = body.points.length
+    const vx = body.points.reduce((sum, p) => sum + p.x - p.px, 0) / count
+    const vy = body.points.reduce((sum, p) => sum + p.y - p.py, 0) / count
     for (const p of body.points) {
       p.x += dx
       p.y += dy
+      p.px += dx + vx
+      p.py += dy + vy
     }
   }
 

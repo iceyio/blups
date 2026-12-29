@@ -1,6 +1,6 @@
 import { expect, test } from 'vitest'
 import { MIN_AREA } from './pack'
-import { box, CORNER, JarSim, type Jelly, shape } from './physics'
+import { box, CORNER, JarSim, type Jelly, type Point, shape, tangled } from './physics'
 
 // 4 gb jar at 1360x860, 340 mb system
 const [W, H] = [586, 750]
@@ -156,4 +156,59 @@ test('a much smaller jar does not push them into each other', () => {
   run(sim)
   expectInside(sim, width, height, floor)
   expect(seenPart(sim)).toBeGreaterThan(0.95)
+})
+
+// self-crossing or stuck inside another
+const broken = (sim: JarSim) =>
+  sim.bodies.filter(({ key, points }) => {
+    const { x, y } = shape(points)
+    return tangled(points) || sim.at(x, y) !== key
+  }).map(({ key }) => key)
+
+test('what is tangled', () => {
+  const ring = (...all: [number, number][]): Point[] => all.map(([x, y]) => ({ x, y, px: x, py: y }))
+  expect(tangled(ring([0, 0], [10, 0], [10, 10], [0, 10]))).toBe(false)
+  expect(tangled(ring([0, 0], [10, 10], [10, 0], [0, 10]))).toBe(true)
+})
+
+test('dragging one through the others leaves nothing tangled or stuck', () => {
+  const spots = [[0.9, 0.9], [0.1, 0.9], [0.5, 0.1], [0.95, 0.5], [0.05, 0.95]]
+  for (const { key } of five()) {
+    const sim = filled(five())
+    run(sim)
+    for (const [x, y] of spots) {
+      sim.drag(key, x * W, y * H)
+      for (let n = 0; n < 15; n++) sim.step()
+    }
+    sim.drop()
+    run(sim)
+    expect([key, broken(sim)]).toEqual([key, []])
+    expectInside(sim)
+  }
+})
+
+test('a dragged jelly still follows the pointer', () => {
+  const sim = filled([jelly('discord-bot', 130)])
+  run(sim)
+  sim.drag('discord-bot', 480, 150)
+  for (let n = 0; n < 60; n++) sim.step()
+  const { x, y } = shape(sim.bodies[0].points)
+  expect(Math.hypot(x - 480, y - 150)).toBeLessThan(25)
+})
+
+test('a tangled jelly gets loose by itself', () => {
+  const sim = filled(five())
+  run(sim)
+  const { points } = sim.bodies.find(({ key }) => key === 'jellyfin')!
+  // swap every second point with the opposite one
+  const half = Math.floor(points.length / 2)
+  for (let i = 0; i < half; i += 2) {
+    const [p, q] = [points[i], points[i + half]]
+    ;[p.x, p.y, p.px, p.py, q.x, q.y, q.px, q.py] = [q.x, q.y, q.x, q.y, p.x, p.y, p.x, p.y]
+  }
+  expect(broken(sim)).toContain('jellyfin')
+  sim.poke('discord-bot', 0, 0)
+  expect(run(sim)).toBeLessThan(2000)
+  expect(broken(sim)).toEqual([])
+  expectAreas(sim)
 })

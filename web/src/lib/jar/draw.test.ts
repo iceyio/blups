@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest'
-import { arrange, fit, LITTLE, marks } from './draw'
+import { arrange, fit, LITTLE, marks, roomy } from './draw'
 import { MIN_AREA } from './pack'
 import { project, snapshot } from '../testing'
 
@@ -66,4 +66,14 @@ test('stopped projects keep their own outline, however many there are', () => {
 test('no total does not divide by zero', () => {
   const { jellies } = arrange(snapshot([project('gitea', 1e9)], { host: { memTotal: 0, memAvailable: 0, cpuPct: 0, diskPct: 0, booted: null } }), 600, 800)
   expect(Number.isFinite(jellies[0].area)).toBe(true)
+})
+
+test('the free RAM does not come and go while jellies wobble', () => {
+  const host = { memTotal: 4e9, memAvailable: 1.3e9, cpuPct: 0, diskPct: 0, booted: null }
+  const top = (y: number, settled: boolean) => ({ settled, bodies: [{ key: 'gitea', area: 1, slack: 1, points: [{ x: 0, y, px: 0, py: y }] }] })
+  expect([roomy(top(200, false), host, null), roomy(top(50, false), host, null)]).toEqual([true, false])
+  expect([roomy(top(50, false), host, true), roomy(top(200, false), host, false)], 'it waits until they rest').toEqual([true, false])
+  expect([roomy(top(90, true), host, true), roomy(top(90, true), host, false)]).toEqual([true, false])
+  expect([roomy(top(50, true), host, true), roomy(top(200, true), host, false)]).toEqual([false, true])
+  expect(roomy(top(200, true), { ...host, memAvailable: 0.5e9 }, true)).toBe(false)
 })
