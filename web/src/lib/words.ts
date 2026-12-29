@@ -51,21 +51,21 @@ export function stats({ presence, mem, wasMem, speed, containers }: ProjectNow, 
   if (presence !== 'running') return []
   const { state, ms, usual } = speed
   const slow = state === 'slow'
-  const said: Stat[] = []
-  if (known) said.push({ label: 'ram', value: bytes(mem), normal: wasMem && bytes(wasMem[1]), bad: wasMem !== null })
-  if (state === 'down') said.push({ label: 'response', value: 'down', normal: null, bad: true })
+  const list: Stat[] = []
+  if (known) list.push({ label: 'ram', value: bytes(mem), normal: wasMem && bytes(wasMem[1]), bad: wasMem !== null })
+  if (state === 'down') list.push({ label: 'response', value: 'down', normal: null, bad: true })
   else if (ms !== null && state !== 'noUrl' && state !== 'unproven') {
-    said.push({ label: 'response', value: `${ms} ms`, normal: slow ? `${usual} ms` : null, bad: slow })
+    list.push({ label: 'response', value: `${ms} ms`, normal: slow ? `${usual} ms` : null, bad: slow })
   }
   // latest start, so restart loops are visible
   const starts = containers.flatMap(({ state, started }) => (state === 'running' && started !== null ? [started] : []))
-  if (starts.length) said.push({ label: 'uptime', value: since(Math.max(...starts), now), normal: null, bad: false })
-  return said
+  if (starts.length) list.push({ label: 'uptime', value: since(Math.max(...starts), now), normal: null, bad: false })
+  return list
 }
 
 export function facts({ key, presence, problems }: ProjectNow): string[] {
-  const said = problems.map((problem) => wrong(problem, key)).filter((words) => words !== null)
-  return presence === 'stopped' ? ['stopped.', ...said] : said
+  const sentences = problems.map((problem) => wrong(problem, key)).filter((words) => words !== null)
+  return presence === 'stopped' ? ['stopped.', ...sentences] : sentences
 }
 
 const BEGAN = { slow: 'responses got slow', ramJump: 'ram use went above normal', notAnswering: 'stopped responding' }
@@ -81,22 +81,22 @@ function crash({ exitCode, oom }: Incident): string {
 }
 
 export function mark(incident: Incident, now: number): string {
-  const what = incident.kind === 'crash' ? crash(incident) : BEGAN[incident.kind]
-  return `${when(incident.start, now)}, ${what}`
+  const label = incident.kind === 'crash' ? crash(incident) : BEGAN[incident.kind]
+  return `${when(incident.start, now)}, ${label}`
 }
 
 export function trouble(incident: Incident, now: number): string {
   const { kind, start, end, count, container, project } = incident
   const at = when(start, now)
   if (kind === 'crash') {
-    const who = container === null ? '' : `${short(container, project)} `
-    return `${at}, ${who}${crash(incident)}${count > 1 ? `, ${count} times` : ''}`
+    const service = container === null ? '' : `${short(container, project)} `
+    return `${at}, ${service}${crash(incident)}${count > 1 ? `, ${count} times` : ''}`
   }
-  const what = { slow: 'slow responses', ramJump: 'high ram use', notAnswering: 'not responding' }[kind]
-  if (end === null) return `${at}, ${what}, ongoing`
+  const label = { slow: 'slow responses', ramJump: 'high ram use', notAnswering: 'not responding' }[kind]
+  if (end === null) return `${at}, ${label}, ongoing`
   const minutes = Math.floor((end - start) / 60_000)
   const [amount, unit] = minutes < 120 ? [minutes, 'minute'] : [Math.floor(minutes / 60), 'hour']
-  return `${at}, ${what} for ${amount < 1 ? 'less than a minute' : `${amount} ${unit}${amount === 1 ? '' : 's'}`}`
+  return `${at}, ${label} for ${amount < 1 ? 'less than a minute' : `${amount} ${unit}${amount === 1 ? '' : 's'}`}`
 }
 
 export function answered({ ms, status }: Check): string {

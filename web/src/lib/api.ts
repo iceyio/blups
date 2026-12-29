@@ -1,4 +1,4 @@
-// types from src/world.rs, src/store.rs and src/web.rs. times are unix ms, sizes are bytes
+// types from src/world.rs, src/model.rs and src/web.rs. times are unix ms, sizes are bytes
 export type Face = 'happy' | 'sleepy' | 'stuffed' | 'fellOver'
 export type Presence = 'running' | 'stopped' | 'fallen'
 export type Problem =
@@ -90,7 +90,7 @@ export class Failed extends Error {
   }
 }
 
-async function ask<T>(method: string, path: string, body?: unknown): Promise<T> {
+async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
   const init: RequestInit = { method }
   if (body !== undefined) {
     init.headers = { 'Content-Type': 'application/json' }
@@ -109,23 +109,23 @@ async function ask<T>(method: string, path: string, body?: unknown): Promise<T> 
   return answer.status === 204 ? (undefined as T) : answer.json()
 }
 
-const of = (key: string) => `/projects/${encodeURIComponent(key)}`
+const projectPath = (key: string) => `/projects/${encodeURIComponent(key)}`
 
 export const api = {
-  session: () => ask<{ state: Session }>('GET', '/session'),
-  setup: (password: string) => ask<{ state: Session }>('POST', '/setup', { password }),
-  login: (password: string) => ask<{ state: Session }>('POST', '/login', { password }),
-  password: (current: string, password: string) => ask<void>('POST', '/password', { current, password }),
-  logout: () => ask<void>('POST', '/logout'),
-  history: () => ask<History>('GET', '/history'),
+  session: () => request<{ state: Session }>('GET', '/session'),
+  setup: (password: string) => request<{ state: Session }>('POST', '/setup', { password }),
+  login: (password: string) => request<{ state: Session }>('POST', '/login', { password }),
+  password: (current: string, password: string) => request<void>('POST', '/password', { current, password }),
+  logout: () => request<void>('POST', '/logout'),
+  history: () => request<History>('GET', '/history'),
   logs: (key: string, range: { around?: number; from?: number; before?: number } = {}) => {
     const query = Object.entries(range).map(([name, value]) => `${name}=${value}`)
-    return ask<Logs>('GET', `${of(key)}/logs${query.length ? `?${query.join('&')}` : ''}`)
+    return request<Logs>('GET', `${projectPath(key)}/logs${query.length ? `?${query.join('&')}` : ''}`)
   },
-  incidents: (key: string) => ask<Incident[]>('GET', `${of(key)}/incidents`),
-  incident: (id: number) => ask<Incident>('GET', `/incidents/${id}`),
-  read: (id: number) => ask<void>('POST', `/incidents/${id}/read`),
-  change: (key: string, change: Change) => ask<{ check: Check | null }>('PATCH', of(key), change),
-  dismiss: (key: string) => ask<void>('POST', `${of(key)}/dismiss`),
-  elsewhere: () => ask<Elsewhere[]>('GET', '/elsewhere'),
+  incidents: (key: string) => request<Incident[]>('GET', `${projectPath(key)}/incidents`),
+  incident: (id: number) => request<Incident>('GET', `/incidents/${id}`),
+  read: (id: number) => request<void>('POST', `/incidents/${id}/read`),
+  change: (key: string, change: Change) => request<{ check: Check | null }>('PATCH', projectPath(key), change),
+  dismiss: (key: string) => request<void>('POST', `${projectPath(key)}/dismiss`),
+  elsewhere: () => request<Elsewhere[]>('GET', '/elsewhere'),
 }

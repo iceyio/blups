@@ -14,12 +14,12 @@ class Toasts {
 
   // replaces a toast with the same text
   add(text: string, alert: Alert | null = null) {
-    const others = this.all.filter((one) => one.text !== text || one.alert?.project.key !== alert?.project.key)
+    const others = this.all.filter((toast) => toast.text !== text || toast.alert?.project.key !== alert?.project.key)
     this.all = [...others, { id: ++last, text, alert, left: SECONDS }].slice(-MOST)
   }
 
   drop(id: number) {
-    this.all = this.all.filter((one) => one.id !== id)
+    this.all = this.all.filter((toast) => toast.id !== id)
   }
 
   clear() {
@@ -27,7 +27,7 @@ class Toasts {
   }
 
   age() {
-    this.all = this.all.map((one) => ({ ...one, left: one.left - 1 })).filter(({ left }) => left > 0)
+    this.all = this.all.map((toast) => ({ ...toast, left: toast.left - 1 })).filter(({ left }) => left > 0)
   }
 }
 

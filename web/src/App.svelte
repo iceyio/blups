@@ -109,8 +109,8 @@
   const onNothing = ({ target }: Event) => !(target as Element).closest?.('[data-keeps], a, button, dialog, [popover]')
   function press(event: PointerEvent) {
     // jellies prevent the event. with a menu open, a click only closes it
-    const menu = [...document.querySelectorAll<HTMLElement>('[popover]')].some((one) => one.matches(':popover-open'))
-    away = !event.defaultPrevented && !menu && onNothing(event)
+    const menuOpen = [...document.querySelectorAll<HTMLElement>('[popover]')].some((menu) => menu.matches(':popover-open'))
+    away = !event.defaultPrevented && !menuOpen && onNothing(event)
   }
   const click = (event: MouseEvent) => away && onNothing(event) && choose(null)
 
@@ -164,7 +164,7 @@
           {#key selected}
             <Panel
               bind:this={view}
-              of={selected}
+              projectKey={selected}
               name={project?.name ?? gone!.name}
               {project}
               now={snapshot.at}

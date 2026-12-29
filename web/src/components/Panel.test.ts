@@ -23,7 +23,7 @@ afterEach(() => {
 const open = (shown: ProjectNow | null, routes: Record<string, unknown> = {}) => {
   const all: Record<string, unknown> = { 'GET /api/projects/gitea/logs': none, 'GET /api/projects/gitea/incidents': [], ...routes }
   const asked = serve(all)
-  const props = { of: 'gitea', name: shown?.name ?? 'gitea', project: shown, now: NOW, memKnown: true, onhide: vi.fn(), onclose: vi.fn() }
+  const props = { projectKey: 'gitea', name: shown?.name ?? 'gitea', project: shown, now: NOW, memKnown: true, onhide: vi.fn(), onclose: vi.fn() }
   const { rerender, container } = render(Panel, props)
   return { asked, routes: all, props, rerender, container, changes: () => asked.filter(({ route }) => !route.startsWith('GET')) }
 }

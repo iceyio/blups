@@ -28,8 +28,8 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-const open = async (props: { marker?: { at: number; text: string } | null; saved?: () => Promise<LogLine[]>; gone?: boolean } = {}) => {
-  const all = { of: 'gitea', marker: null, jump: !!props.marker, ...props }
+const open = async (props: { marker?: { at: number; text: string } | null; savedLines?: () => Promise<LogLine[]>; gone?: boolean } = {}) => {
+  const all = { projectKey: 'gitea', marker: null, jump: !!props.marker, ...props }
   const { rerender } = render(Logs, all)
   await vi.waitFor(() => expect(screen.getByRole('log').getAttribute('aria-busy')).toBe('false'))
   await tick()
@@ -67,7 +67,7 @@ test('with a marker: the lines around it, at the marker', async () => {
 test('while loading it says so, without an alert that has no lines around it', async () => {
   const { promise, resolve } = later()
   serve({ 'GET /api/projects/gitea/logs': promise })
-  render(Logs, { of: 'gitea', marker: { at: MARKER, text: '01:41, ram use went above normal' }, several: true })
+  render(Logs, { projectKey: 'gitea', marker: { at: MARKER, text: '01:41, ram use went above normal' }, several: true })
   await tick()
   const log = screen.getByRole('log')
   expect([log.getAttribute('aria-busy'), log.children.length, !!screen.getByText('loading logs')]).toEqual(['true', 0, true])
@@ -270,14 +270,14 @@ test('unreadable logs, failures and nothing at all', async () => {
 
 test('saved lines fill in what docker no longer has', async () => {
   serve({ 'GET /api/projects/gitea/logs?around=2': { lines: [line(5, 'five'), line(6, 'six')], unreadable: [], more: false } })
-  await open({ saved: async () => [line(1, 'one'), line(5, 'five')], marker: { at: 2, text: 'crashed' } })
+  await open({ savedLines: async () => [line(1, 'one'), line(5, 'five')], marker: { at: 2, text: 'crashed' } })
   expect(texts()).toEqual(['one', 'crashed', 'five', 'six'])
   expect(String(FakeSocket.all[0].url)).toContain('from=6')
 })
 
 test('of a removed project there are only saved lines', async () => {
   const asked = serve({})
-  await open({ gone: true, saved: async () => [line(1, 'last words')], marker: { at: 2, text: 'exited with code 1' } })
+  await open({ gone: true, savedLines: async () => [line(1, 'last words')], marker: { at: 2, text: 'exited with code 1' } })
   expect(texts()).toEqual(['last words', 'exited with code 1'])
   expect([asked.length, FakeSocket.all.length]).toEqual([0, 0])
 })
@@ -300,7 +300,7 @@ test('a lost stream goes on after the last line, and closing ends it', async () 
 test('closing it at any moment of loading is no error', async () => {
   serve({ 'GET /api/projects/gitea/logs': { lines: [line(1, 'a')], unreadable: [] } })
   for (let moment = 0; moment < 40; moment++) {
-    render(Logs, { of: 'gitea', marker: null })
+    render(Logs, { projectKey: 'gitea', marker: null })
     for (let n = 0; n < moment; n++) await Promise.resolve()
     cleanup()
   }
