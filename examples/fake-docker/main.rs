@@ -44,7 +44,7 @@ async fn main() {
         second += 1;
         scene.write_proc(&folder.join("proc"), second);
         for (n, c) in containers.iter().enumerate() {
-            if (second as usize + n) % 7 == 0 && !(name == "down" && c.name.starts_with("discord-bot")) {
+            if (second as usize + n).is_multiple_of(7) && !(name == "down" && c.name.starts_with("discord-bot")) {
                 let service = &c.labels["com.docker.compose.service"];
                 fake.say(&c.id, false, &scenes::talk(service, second as i64));
             }
