@@ -13,7 +13,6 @@ pub struct Container {
     pub state: RunState,
     /// only set after it exited
     pub exit_code: Option<i64>,
-    pub oom: bool,
     pub health: Health,
     pub mem_limit: Option<u64>,
     pub tty: bool,
@@ -86,7 +85,6 @@ pub struct RawStats {
 pub struct CpuStats {
     pub cpu_usage: CpuUsage,
     pub system_cpu_usage: u64,
-    pub online_cpus: u32,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -137,8 +135,6 @@ pub(super) struct Inspected {
 #[serde(rename_all = "PascalCase")]
 struct InspectedState {
     status: RunState,
-    #[serde(rename = "OOMKilled", default)]
-    oom_killed: bool,
     #[serde(default)]
     exit_code: i64,
     #[serde(default)]
@@ -189,7 +185,6 @@ impl From<Inspected> for Container {
             labels: raw.config.labels.unwrap_or_default(),
             state,
             exit_code: ended.then_some(raw.state.exit_code),
-            oom: raw.state.oom_killed,
             health: raw.state.health.map_or(Health::None, |h| h.status),
             mem_limit: (raw.host_config.memory > 0).then_some(raw.host_config.memory),
             tty: raw.config.tty,

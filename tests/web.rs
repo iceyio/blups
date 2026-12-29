@@ -7,9 +7,10 @@ use std::time::Duration;
 use blups::auth::Auth;
 use blups::config::{Config, Endpoint};
 use blups::docker::Docker;
+use blups::model::{Incident, Kind};
 use blups::now;
 use blups::runner::start;
-use blups::store::{Incident, Kind, Store};
+use blups::store::Store;
 use blups::web::router;
 use blups::world::Snapshot;
 use ciborium::Value as Cbor;
@@ -414,9 +415,9 @@ async fn settings_change_one_at_a_time() {
 #[tokio::test]
 async fn live_snapshots_and_history() {
     let site = site().await;
-    let minute = blups::store::Minute { at: now() - 60_000, mem: 5, cpu: 1.0, ms: Some(90), slow: true };
+    let minute = blups::model::Minute { at: now() - 60_000, mem: 5, cpu: 1.0, ms: Some(90), slow: true };
     site.store.add_minute(ODD, &minute).unwrap();
-    site.store.add_minute(ODD, &blups::store::Minute { at: now() - 4 * 3_600_000, ..minute }).unwrap();
+    site.store.add_minute(ODD, &blups::model::Minute { at: now() - 4 * 3_600_000, ..minute }).unwrap();
     let history = site.json("/api/history").await;
     assert_eq!(history[ODD].as_array().unwrap().len(), 1);
     assert_eq!((&history[ODD][0]["ms"], &history[ODD][0]["slow"]), (&json!(90), &json!(true)));

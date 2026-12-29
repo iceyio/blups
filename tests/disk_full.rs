@@ -4,8 +4,9 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
 use blups::auth::Auth;
+use blups::model::{Incident, Kind};
 use blups::now;
-use blups::store::{Incident, Kind, Store};
+use blups::store::Store;
 use reqwest::{Client, Response};
 use serde_json::json;
 

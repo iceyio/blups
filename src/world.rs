@@ -5,12 +5,10 @@ use serde::Serialize;
 
 use crate::Ms;
 use crate::docker::{Action, Container, DockerEvent, Health, RunState};
+use crate::model::{Check, Incident, Kind, Minute, Settings, Usual};
 use crate::project::{LabelSettings, group_key, is_one_off, label_settings};
 use crate::readings::{Host, Reading, cpu_pct};
-use crate::rules::{
-    Ending, Face, Named, Problem, SpeedState, Usual, ending, face, headline, is_slow, median, ram_jump,
-};
-use crate::store::{Incident, Kind, Minute, Settings};
+use crate::rules::{Ending, Face, Named, Problem, SpeedState, ending, face, headline, is_slow, median, ram_jump};
 
 const SECOND: Ms = 1000;
 const MINUTE: Ms = 60 * SECOND;
@@ -56,14 +54,6 @@ pub enum Input {
     },
     Dismiss(String),
     Tick,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
-pub struct Check {
-    pub at: Ms,
-    pub ms: Option<u32>,
-    pub status: Option<u16>,
-    pub guessed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -159,6 +149,12 @@ pub struct ContainerNow {
     pub started: Option<Ms>,
 }
 
+pub struct KnownProject {
+    pub key: String,
+    pub name: String,
+    pub hidden: bool,
+}
+
 #[derive(Default)]
 pub struct World {
     /// shown while docker is down
@@ -216,7 +212,7 @@ struct Project {
 struct Open {
     incident: Incident,
     /// crashes only: service name and last crash
-    who: String,
+    service: String,
     last: Ms,
     was_mem: Option<(Ms, u64)>,
 }
@@ -231,7 +227,7 @@ struct Speed {
     slow_since: Option<Ms>,
     usual: Usual,
     /// the url `usual` belongs to
-    of: Option<String>,
+    usual_url: Option<String>,
 }
 
 #[derive(Default)]
@@ -270,7 +266,7 @@ fn early<'a>(all: &'a mut HashMap<String, Early>, id: &str, now: Ms) -> &'a mut 
 }
 
 /// same for a container and its replacement
-fn who(c: &Container) -> &str {
+fn service_name(c: &Container) -> &str {
     let name = c.labels.get("com.docker.compose.service").unwrap_or(&c.name);
     // coolify adds the deploy time to the name
     let is_time = |end: &str| end.len() > 8 && end.bytes().all(|b| b.is_ascii_digit() || b == b'T');
@@ -481,13 +477,13 @@ impl World {
         let signals = &live.signals;
         let oom = signals.oom.is_some_and(|when| at - when <= MINUTE);
         let kill = signals.kill.as_ref().map(|(at, signal)| (*at, signal.as_str()));
-        let how = ending(exit_code, oom, kill, live.info.stop_signal.as_deref(), at, is_one_off(&live.info));
-        if !matches!(how, Ending::Crashed { .. }) {
+        let outcome = ending(exit_code, oom, kill, live.info.stop_signal.as_deref(), at, is_one_off(&live.info));
+        if !matches!(outcome, Ending::Crashed { .. }) {
             return;
         }
         let Some(project) = self.projects.get_mut(&live.project) else { return };
-        let who = who(&live.info);
-        let same = |open: &&mut Open| open.incident.kind == Kind::Crash && open.who == who;
+        let service = service_name(&live.info);
+        let same = |open: &&mut Open| open.incident.kind == Kind::Crash && open.service == service;
         if let Some(open) = project.open.iter_mut().find(same) {
             open.last = at;
             open.incident.count += 1;
@@ -497,7 +493,7 @@ impl World {
             return;
         }
         let open = project.begin(&live.project, Kind::Crash, at, &mut self.last_id);
-        open.who = who.to_string();
+        open.service = service.to_string();
         (open.incident.exit_code, open.incident.oom) = (Some(exit_code), oom);
         open.incident.container = Some(live.info.name.clone());
         out.push(Effect::Save(open.incident.clone()));
@@ -586,7 +582,7 @@ impl World {
                     open.incident.kind == Kind::Crash
                         && own().any(|live| {
                             live.running()
-                                && who(&live.info) == open.who
+                                && service_name(&live.info) == open.service
                                 && live.info.started.is_some_and(|at| at >= open.last && now - at >= STEADY_AFTER)
                         })
                 },
@@ -647,8 +643,13 @@ impl World {
         }
     }
 
-    pub fn known(&self) -> Vec<(String, String, bool)> {
-        self.projects.iter().map(|(key, project)| (key.clone(), project.name(key), project.hidden())).collect()
+    pub fn known(&self) -> Vec<KnownProject> {
+        let known = |(key, project): (&String, &Project)| KnownProject {
+            key: key.clone(),
+            name: project.name(key),
+            hidden: project.hidden(),
+        };
+        self.projects.iter().map(known).collect()
     }
 
     fn project_now(&self, key: &str, project: &Project) -> ProjectNow {
@@ -761,13 +762,13 @@ impl Project {
         }
         // `docker compose down` stops containers one by one, so the url can disappear briefly
         if let Some((new, _)) = &url
-            && self.speed.of.as_ref() != Some(new)
+            && self.speed.usual_url.as_ref() != Some(new)
         {
-            if self.speed.of.is_some() {
+            if self.speed.usual_url.is_some() {
                 self.speed = Speed::default();
                 out.push(Effect::ForgetSpeed(key.to_string()));
             }
-            self.speed.of = Some(new.clone());
+            self.speed.usual_url = Some(new.clone());
         }
         self.speed.url = url;
         self.speed.fails = 0;
@@ -800,7 +801,7 @@ impl Project {
             before: self.recent.iter().filter(|m| m.at < start && m.at >= start - BEFORE).copied().collect(),
             lines: vec![],
         };
-        self.open.push(Open { incident, who: String::new(), last: start, was_mem: None });
+        self.open.push(Open { incident, service: String::new(), last: start, was_mem: None });
         self.open.last_mut().expect("just pushed")
     }
 

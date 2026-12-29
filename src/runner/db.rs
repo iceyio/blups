@@ -1,0 +1,71 @@
+use std::sync::Arc;
+
+use tokio::sync::mpsc::UnboundedReceiver;
+
+use super::Shared;
+use crate::docker::LogLine;
+use crate::model::{Incident, Minute, Settings};
+use crate::store::{Store, StoreError};
+use crate::world::Input;
+use crate::{Ms, now};
+
+const DAY: Ms = 24 * 60 * 60_000;
+
+/// done in order
+pub(super) enum DbWork {
+    LoadProject(String),
+    SaveIncident(Incident),
+    EndIncident { id: i64, at: Ms },
+    SaveLines(i64, Vec<LogLine>),
+    AddMinute { project: String, minute: Minute },
+    ForgetSpeed(String),
+    RefreshUsual(String),
+    Tidy,
+}
+
+pub(super) async fn run(shared: Arc<Shared>, mut queue: UnboundedReceiver<DbWork>) {
+    let mut failing = false;
+    while let Some(work) = queue.recv().await {
+        let worker = shared.clone();
+        let done = tokio::task::spawn_blocking(move || handle(&worker, work)).await;
+        let failed = !matches!(done, Ok(Ok(())));
+        if failed && !failing {
+            // usually a full disk, keep running without history
+            eprintln!(
+                "blups: can't save history: {}",
+                done.map_or_else(|e| e.to_string(), |r| r.unwrap_err().to_string())
+            );
+        }
+        failing = failed;
+    }
+}
+
+fn handle(shared: &Shared, work: DbWork) -> Result<(), StoreError> {
+    let store = &shared.store;
+    match work {
+        DbWork::LoadProject(project) => {
+            // the project only shows up once it has settings, so always send some
+            let settings = store.settings(&project).unwrap_or_default();
+            shared.send(Input::Settings { settings: with_color(store, &project, settings), project: project.clone() });
+            let minutes = store.minutes(&project, now() - DAY)?;
+            shared.send(Input::Past { project: project.clone(), minutes });
+            shared.send(Input::Usual { usual: store.usual(&project)?, project });
+            Ok(())
+        }
+        DbWork::SaveIncident(incident) => store.save_incident(&incident),
+        DbWork::EndIncident { id, at } => store.end_incident(id, at),
+        DbWork::AddMinute { project, minute } => store.add_minute(&project, &minute),
+        DbWork::ForgetSpeed(project) => store.forget_speed(&project),
+        DbWork::SaveLines(id, lines) => store.set_lines(id, &lines),
+        DbWork::RefreshUsual(project) => {
+            shared.send(Input::Usual { usual: store.usual(&project)?, project });
+            Ok(())
+        }
+        DbWork::Tidy => store.tidy(now()),
+    }
+}
+
+pub(super) fn with_color(store: &Store, project: &str, settings: Settings) -> Settings {
+    let color = settings.color.or_else(|| store.palette(project).ok());
+    Settings { color, ..settings }
+}

@@ -21,7 +21,8 @@ services:
     environment:
       CONTAINERS: 1
       EVENTS: 1
-      PING: 1
+      # on by default, not needed
+      PING: 0
       VERSION: 1
       POST: 0
     volumes:

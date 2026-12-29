@@ -5,12 +5,12 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Row, params};
+use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
 
 use crate::Ms;
 use crate::docker::LogLine;
-use crate::rules::Usual;
+use crate::model::{Incident, Kind, Minute, Settings, Usual};
 
 const DAY: Ms = 24 * 60 * 60_000;
 const KEEP_MINUTES: Ms = 7 * DAY;
@@ -22,52 +22,6 @@ pub const COLORS: u8 = 5;
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 pub type StoreError = Box<dyn std::error::Error + Send + Sync>;
-
-/// averages, `ms` is the median
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Minute {
-    pub at: Ms,
-    pub mem: u64,
-    pub cpu: f32,
-    pub ms: Option<u32>,
-    pub slow: bool,
-}
-
-/// `None` = use the label
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Settings {
-    pub name: Option<String>,
-    pub url: Option<String>,
-    pub color: Option<u8>,
-    pub hidden: Option<bool>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum Kind {
-    Crash,
-    NotAnswering,
-    Slow,
-    RamJump,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Incident {
-    pub id: i64,
-    pub project: String,
-    pub kind: Kind,
-    pub start: Ms,
-    pub end: Option<Ms>,
-    pub count: u32,
-    pub container: Option<String>,
-    pub exit_code: Option<i64>,
-    pub oom: bool,
-    /// only `mark_read` changes this
-    pub read: bool,
-    pub before: Vec<Minute>,
-    pub lines: Vec<LogLine>,
-}
 
 #[derive(Clone)]
 pub struct Store(Arc<Mutex<Connection>>);

@@ -2,10 +2,10 @@ use std::collections::BTreeMap;
 
 use blups::Ms;
 use blups::docker::{Action, Container, DockerEvent, Health, RunState};
+use blups::model::{Check, Incident, Kind, Minute, Settings, Usual};
 use blups::readings::{Host, Reading};
-use blups::rules::{Face, Problem, SpeedState, Usual};
-use blups::store::{Incident, Kind, Minute, Settings};
-use blups::world::{Check, Effect, Input, Presence, ProjectNow, World};
+use blups::rules::{Face, Problem, SpeedState};
+use blups::world::{Effect, Input, Presence, ProjectNow, World};
 
 const T: Ms = 1_800_000_000_000;
 const SECOND: Ms = 1000;
@@ -20,7 +20,6 @@ fn container(id: &str, project: &str) -> Container {
         labels: labels.map(|(k, v)| (k.to_string(), v.to_string())).into(),
         state: RunState::Running,
         exit_code: None,
-        oom: false,
         health: Health::None,
         mem_limit: None,
         tty: false,

@@ -21,9 +21,10 @@ use tokio::time::{MissedTickBehavior, interval, sleep};
 
 use crate::auth::{Auth, Refused};
 use crate::docker::{DockerError, LogLine};
+use crate::model::{Incident, Minute, Settings};
 use crate::runner::{Elsewhere, Handle, Logs};
 use crate::speed::valid_url;
-use crate::store::{COLORS, Incident, Minute, SESSION_LIFE, Settings, StoreError};
+use crate::store::{COLORS, SESSION_LIFE, StoreError};
 use crate::world::Snapshot;
 use crate::{Ms, now};
 
@@ -197,7 +198,7 @@ fn visitor(peer: IpAddr, headers: &HeaderMap) -> IpAddr {
         last.trim().parse::<IpAddr>().ok()
     });
     match named.filter(|_| near).unwrap_or(peer).to_canonical() {
-        // same /64
+        // one visitor usually has a whole /64
         IpAddr::V6(ip) => Ipv6Addr::from_bits(ip.to_bits() >> 64 << 64).into(),
         v4 => v4,
     }
@@ -395,8 +396,8 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(from: D) -> Result<Op
 async fn change(State(app): Shared, Path(key): Path<String>, Json(change): Json<Change>) -> Answer<Response> {
     let refuse = |why| Err(Failure(StatusCode::BAD_REQUEST, why));
     let text = |given: Option<String>| given.map(|text| text.trim().to_string()).filter(|text| !text.is_empty());
-    let of = key.clone();
-    let mut settings: Settings = app.handle.with_store(move |store| store.settings(&of)).await?;
+    let project = key.clone();
+    let mut settings: Settings = app.handle.with_store(move |store| store.settings(&project)).await?;
     if let Some(name) = change.name {
         settings.name = text(name);
         if settings.name.as_ref().is_some_and(|name| name.chars().count() > MAX_NAME) {
@@ -468,7 +469,7 @@ mod tests {
 
     #[test]
     fn visitors() {
-        let of = |peer: &str, chains: &[&'static str]| {
+        let visitor_of = |peer: &str, chains: &[&'static str]| {
             let mut headers = HeaderMap::new();
             for chain in chains {
                 headers.append("X-Forwarded-For", HeaderValue::from_static(chain));
@@ -477,15 +478,15 @@ mod tests {
         };
         // proxy on this machine or in a docker network
         for peer in ["127.0.0.1", "172.18.0.4", "::ffff:172.18.0.4", "::1", "fd00::4"] {
-            assert_eq!(of(peer, &["10.9.9.9, 203.0.113.9"]), "203.0.113.9", "{peer}");
+            assert_eq!(visitor_of(peer, &["10.9.9.9, 203.0.113.9"]), "203.0.113.9", "{peer}");
         }
-        assert_eq!(of("172.18.0.4", &["10.9.9.9", "203.0.113.9"]), "203.0.113.9");
+        assert_eq!(visitor_of("172.18.0.4", &["10.9.9.9", "203.0.113.9"]), "203.0.113.9");
         // outside visitors can send whatever they want here
-        assert_eq!(of("198.51.100.7", &["203.0.113.9"]), "198.51.100.7");
-        assert_eq!(of("172.18.0.4", &[]), "172.18.0.4");
-        assert_eq!(of("172.18.0.4", &["203.0.113.9, nonsense"]), "172.18.0.4");
+        assert_eq!(visitor_of("198.51.100.7", &["203.0.113.9"]), "198.51.100.7");
+        assert_eq!(visitor_of("172.18.0.4", &[]), "172.18.0.4");
+        assert_eq!(visitor_of("172.18.0.4", &["203.0.113.9, nonsense"]), "172.18.0.4");
         // same /64
-        assert_eq!(of("172.18.0.4", &["2001:db8:1:2:3:4:5:6"]), "2001:db8:1:2::");
-        assert_eq!(of("::ffff:198.51.100.7", &[]), "198.51.100.7");
+        assert_eq!(visitor_of("172.18.0.4", &["2001:db8:1:2:3:4:5:6"]), "2001:db8:1:2::");
+        assert_eq!(visitor_of("::ffff:198.51.100.7", &[]), "198.51.100.7");
     }
 }

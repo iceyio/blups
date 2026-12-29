@@ -68,12 +68,6 @@ pub enum SpeedState {
     Down,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Usual {
-    pub ms: Option<u32>,
-    pub checks: u32,
-}
-
 pub fn is_slow(last3: &[u32], usual: u32) -> bool {
     last3.len() >= 3 && {
         let now = median(last3.iter().copied());

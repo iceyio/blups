@@ -1,6 +1,7 @@
 use std::path::Path;
 
-use blups::store::{Minute, Store};
+use blups::model::Minute;
+use blups::store::Store;
 use blups::{Ms, now};
 
 use crate::docker::FakeContainer;
@@ -80,6 +81,7 @@ impl Scene {
                     c.name = format!("{n}-{}", c.name.trim_start_matches('-'));
                     c.id = c.name.clone();
                 }
+                // the last service is the one that grows
                 let extra = if place + 1 == p.services.len() { p.mem - p.usual_mem } else { 0 };
                 c.mem = (!self.no_memory).then_some((p.usual_mem as f64 * share) as u64 + extra);
                 c.cpu = self.cpu as f64 / self.projects.len() as f64 / p.services.len() as f64;

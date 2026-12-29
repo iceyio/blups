@@ -59,7 +59,7 @@ impl Auth {
     /// first visitor sets the password
     pub async fn set_up(&self, password: &str, from: IpAddr) -> std::result::Result<String, Refused> {
         self.count_try(from)?;
-        let _alone = self.hashing.lock().await;
+        let _guard = self.hashing.lock().await;
         if self.is_set_up()? {
             return Err(Refused::AlreadySetUp);
         }
@@ -70,7 +70,7 @@ impl Auth {
 
     pub async fn log_in(&self, password: &str, from: IpAddr) -> std::result::Result<String, Refused> {
         self.count_try(from)?;
-        let _alone = self.hashing.lock().await;
+        let _guard = self.hashing.lock().await;
         self.verify(password).await?;
         Ok(self.new_session()?)
     }
@@ -83,7 +83,7 @@ impl Auth {
         from: IpAddr,
     ) -> std::result::Result<(), Refused> {
         self.count_try(from)?;
-        let _alone = self.hashing.lock().await;
+        let _guard = self.hashing.lock().await;
         self.verify(current).await?;
         let hash = new_hash(password).await?;
         // sessions first: if the second write fails, nobody stays logged in who shouldn't
@@ -138,7 +138,7 @@ impl Auth {
         while tries.front().is_some_and(|(at, _)| at.elapsed() > Duration::from_secs(60)) {
             tries.pop_front();
         }
-        if tries.iter().filter(|(_, who)| *who == from).count() >= TRIES_PER_MINUTE {
+        if tries.iter().filter(|(_, ip)| *ip == from).count() >= TRIES_PER_MINUTE {
             return Err(Refused::TooManyTries);
         }
         tries.push_back((Instant::now(), from));

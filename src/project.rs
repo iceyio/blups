@@ -77,7 +77,6 @@ mod tests {
             labels: labels(pairs),
             state: RunState::Running,
             exit_code: None,
-            oom: false,
             health: Health::None,
             mem_limit: None,
             tty: false,

@@ -1,4 +1,4 @@
-//! all docker requests go through `Path`, so only these seven get requests are possible
+//! all docker requests go through `Path`, so only these six get requests are possible
 use std::collections::HashMap;
 use std::fmt::{self, Write};
 use std::sync::Mutex;
@@ -29,7 +29,6 @@ const EVENT_FILTER: &str = "%7B%22type%22%3A%5B%22container%22%5D%2C%22event%22%
     %22pause%22%2C%22unpause%22%2C%22rename%22%2C%22update%22%2C%22health_status%22%5D%7D";
 
 pub enum Path<'a> {
-    Ping,
     Version,
     Events { since: Option<Ms> },
     List,
@@ -85,10 +84,6 @@ pub struct Docker {
 impl Docker {
     pub fn new(endpoint: Endpoint) -> Self {
         Self { endpoint, api: Mutex::new(None), inspected: Mutex::default() }
-    }
-
-    pub async fn ping(&self) -> Result<(), DockerError> {
-        self.whole(Path::Ping).await.map(drop)
     }
 
     /// also picks the api version, so call it again after docker restarts
@@ -190,9 +185,6 @@ impl Docker {
         if let Path::Inspect(id) | Path::Stats(id) | Path::Logs(id, _) = path {
             check_id(id)?;
         }
-        if let Path::Ping = path {
-            return Ok("/_ping".into());
-        }
         if let Path::Version = path {
             return Ok("/version".into());
         }
@@ -206,7 +198,7 @@ impl Docker {
         };
         let mut uri = format!("/v{major}.{minor}");
         match path {
-            Path::Ping | Path::Version => {}
+            Path::Version => {}
             Path::Events { since } => {
                 uri += "/events?filters=";
                 uri += EVENT_FILTER;

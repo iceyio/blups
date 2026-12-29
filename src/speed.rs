@@ -4,8 +4,8 @@ use reqwest::redirect::Policy;
 use reqwest::{Client, Url};
 use tokio::time::Instant;
 
+use crate::model::Check;
 use crate::now;
-use crate::world::Check;
 
 const GIVE_UP: Duration = Duration::from_secs(10);
 

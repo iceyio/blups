@@ -21,7 +21,7 @@ fn listed(id: &str, status: &str) -> Route {
 fn inspected() -> Route {
     let body = r#"{
         "Id":"abc123","Name":"/gitea-web-1","Created":"2026-11-30T12:31:11.411184311Z",
-        "State":{"Status":"exited","Running":false,"OOMKilled":true,"ExitCode":137,
+        "State":{"Status":"exited","Running":false,"ExitCode":137,
             "StartedAt":"2026-12-27T08:16:01.109Z","FinishedAt":"2026-12-27T08:17:01Z",
             "Health":{"Status":"unhealthy","FailingStreak":3,"Log":[{"Output":"SECRET in a health check"}]}},
         "HostConfig":{"Memory":16777216,"AutoRemove":true,"LogConfig":{"Type":"json-file","Config":{}}},
@@ -31,7 +31,7 @@ fn inspected() -> Route {
 }
 
 fn stats() -> Route {
-    let body = r#"{"cpu_stats":{"cpu_usage":{"total_usage":10311687000},"system_cpu_usage":111607490000000,"online_cpus":8},
+    let body = r#"{"cpu_stats":{"cpu_usage":{"total_usage":10311687000},"system_cpu_usage":111607490000000},
         "memory_stats":{"usage":26628096,"stats":{"inactive_file":6930432},"limit":14550638592}}"#;
     ("/stats", 200, body.to_string())
 }
@@ -52,7 +52,6 @@ fn events() -> Route {
 fn all_routes() -> Vec<Route> {
     vec![
         version(VERSION),
-        ("/_ping", 200, "OK".into()),
         events(),
         listed("abc123", "Up 7 minutes"),
         inspected(),
@@ -62,7 +61,6 @@ fn all_routes() -> Vec<Route> {
 }
 
 async fn call_everything(docker: &Docker) {
-    docker.ping().await.unwrap();
     assert_eq!(docker.version().await.unwrap(), "29.10.2");
     docker.list().await.unwrap();
     let raw = docker.stats("abc123").await.unwrap();
@@ -93,7 +91,6 @@ async fn paths_are_exact() {
     assert_eq!(
         socket.paths(),
         [
-            "/_ping",
             "/version",
             "/v1.44/containers/json?all=true",
             "/v1.44/containers/abc123/json",
@@ -127,7 +124,7 @@ async fn env_is_dropped() {
     assert!(!format!("{found:?}").contains("SECRET"));
     assert_eq!((c.id.as_str(), c.name.as_str()), ("abc123", "gitea-web-1"));
     assert_eq!(c.labels["com.docker.compose.project"], "gitea");
-    assert_eq!((c.state, c.exit_code, c.oom), (RunState::Exited, Some(137), true));
+    assert_eq!((c.state, c.exit_code), (RunState::Exited, Some(137)));
     assert_eq!((c.health, c.mem_limit), (Health::Unhealthy, Some(16777216)));
     assert_eq!((c.tty, c.auto_remove, c.stop_signal.as_deref()), (true, true, Some("SIGQUIT")));
     assert_eq!(c.log_driver, "json-file");

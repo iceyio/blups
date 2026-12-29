@@ -85,7 +85,6 @@ impl FakeDocker {
         _ = std::fs::remove_file(socket);
         let listener = UnixListener::bind(socket).expect("bind the fake docker socket");
         let app = Router::new()
-            .route("/_ping", get(async || "OK"))
             .route(
                 "/version",
                 get(async || Json(json!({"Version": "fake", "ApiVersion": "1.57", "MinAPIVersion": "1.40"}))),
@@ -210,7 +209,7 @@ async fn inspect(State(fake): Fake, UrlPath((_, id)): UrlPath<(String, String)>)
     Ok(Json(json!({
         "Id": c.id, "Name": format!("/{}", c.name), "Created": time(c.created),
         "State": {
-            "Status": if c.running { "running" } else { "exited" }, "OOMKilled": false,
+            "Status": if c.running { "running" } else { "exited" },
             "ExitCode": c.exit_code, "StartedAt": time(c.started),
         },
         "HostConfig": {"Memory": c.mem_limit, "AutoRemove": false, "LogConfig": {"Type": c.driver, "Config": {}}},
@@ -226,7 +225,7 @@ async fn stats(State(fake): Fake, UrlPath((_, id)): UrlPath<(String, String)>) -
     Ok(Json(json!({
         "cpu_stats": {
             "cpu_usage": {"total_usage": (system * c.cpu / 100.0) as u64},
-            "system_cpu_usage": system as u64, "online_cpus": 2,
+            "system_cpu_usage": system as u64,
         },
         "memory_stats": memory,
     })))
