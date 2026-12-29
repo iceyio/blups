@@ -28,7 +28,6 @@ const PASSWORD: &str = "correct horse";
 struct Site {
     host: String,
     client: Client,
-    auth: Arc<Auth>,
     store: Store,
     fake: Arc<FakeDocker>,
     snapshots: watch::Receiver<Arc<Snapshot>>,
@@ -54,15 +53,14 @@ async fn fresh() -> Site {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let host = listener.local_addr().unwrap().to_string();
     let snapshots = handle.snapshots.clone();
-    let app = router(handle, auth.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>();
+    let app = router(handle, auth).into_make_service_with_connect_info::<std::net::SocketAddr>();
     tokio::spawn(async move { axum::serve(listener, app).await });
-    Site { host, client: Client::new(), auth, store, fake, snapshots, cookie: None, _dir: dir }
+    Site { host, client: Client::new(), store, fake, snapshots, cookie: None, _dir: dir }
 }
 
 async fn site() -> Site {
     let mut site = fresh().await;
-    let code = site.auth.new_code().unwrap();
-    let answer = site.post("/api/setup", json!({"code": code, "password": PASSWORD})).await;
+    let answer = site.post("/api/setup", json!({"password": PASSWORD})).await;
     assert_eq!(answer.status(), 200);
     site.cookie = Some(cookie(&answer));
     site
@@ -138,6 +136,7 @@ async fn everything_needs_a_session() {
     let project = format!("/api/projects/{ODD_ENCODED}");
     for (method, path) in [
         (Method::POST, "/api/logout".to_string()),
+        (Method::POST, "/api/password".into()),
         (Method::GET, "/api/live".into()),
         (Method::GET, "/api/history".into()),
         (Method::GET, format!("{project}/logs")),
@@ -161,16 +160,15 @@ async fn everything_needs_a_session() {
 }
 
 #[tokio::test]
-async fn setup_needs_the_code() {
+async fn the_first_visitor_chooses_the_password() {
     let site = fresh().await;
-    let code = site.auth.new_code().unwrap();
-    assert_eq!(code.len(), 8);
     assert_eq!(site.json("/api/session").await, json!({"state": "setup"}));
-    let setup = |code: &str, password: &str| site.post("/api/setup", json!({"code": code, "password": password}));
-    assert_eq!(setup("WRONG234", PASSWORD).await.status(), 403);
-    assert_eq!(setup(&code, "too short").await.status(), 400);
-    assert_eq!(setup(&format!(" {} ", code.to_lowercase()), "ten chars!").await.status(), 200);
-    assert_eq!(setup(&code, PASSWORD).await.status(), 409);
+    let setup = async |password: &str| site.post("/api/setup", json!({"password": password})).await.status().as_u16();
+    assert_eq!(setup("too short").await, 400);
+    let mut both = <[u16; 2]>::from(tokio::join!(setup("ten chars!"), setup(PASSWORD)));
+    both.sort();
+    assert_eq!(both, [200, 409], "of two at the same time, one wins");
+    assert_eq!(setup(PASSWORD).await, 409);
     assert_eq!(site.json("/api/session").await, json!({"state": "login"}));
 }
 
@@ -188,15 +186,59 @@ async fn login_and_logout() {
 }
 
 #[tokio::test]
-async fn a_reset_ends_sessions_and_asks_for_a_new_code() {
+async fn a_password_from_the_command_line_ends_sessions() {
     let site = site().await;
-    // `blups reset-password` is a separate process
-    let code = Auth::new(site.store.clone()).reset().unwrap();
+    // `blups set-password` is a separate process
+    let auth = Auth::new(site.store.clone());
+    assert!(auth.set_password("too short").await.is_err());
+    assert_eq!(site.get("/api/history").await.status(), 200);
+    auth.set_password("another password").await.unwrap();
     assert_eq!(site.get("/api/history").await.status(), 401);
-    assert_eq!(site.json("/api/session").await, json!({"state": "setup"}));
-    let answer = site.post("/api/setup", json!({"code": code, "password": "another password"})).await;
-    assert_eq!(answer.status(), 200);
+    assert_eq!(site.json("/api/session").await, json!({"state": "login"}));
     assert_eq!(site.login(PASSWORD).await.status(), 401);
+    assert_eq!(site.login("another password").await.status(), 200);
+}
+
+#[tokio::test]
+async fn a_new_password_needs_the_old_one_and_ends_other_sessions() {
+    let site = site().await;
+    let other = cookie(&site.login(PASSWORD).await);
+    let change = async |current: &str, password: &str| {
+        let answer = site.post("/api/password", json!({"current": current, "password": password})).await;
+        answer.status().as_u16()
+    };
+    let other_is_in = async || {
+        let request = site.client.get(format!("http://{}/api/history", site.host)).header("Cookie", &other);
+        request.send().await.unwrap().status() == 200
+    };
+    assert_eq!(change("wrong password", "another password").await, 401);
+    assert_eq!(change(PASSWORD, "too short").await, 400);
+    assert!(other_is_in().await, "a refused change changes nothing");
+    assert_eq!(change(PASSWORD, "another password").await, 204);
+    assert_eq!(site.get("/api/history").await.status(), 200);
+    assert!(!other_is_in().await);
+    assert_eq!(site.login(PASSWORD).await.status(), 401);
+    assert_eq!(site.login("another password").await.status(), 200);
+}
+
+#[test]
+fn set_password_reads_a_pipe() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |typed: &str| {
+        let mut blups = std::process::Command::new(env!("CARGO_BIN_EXE_blups"))
+            .arg("set-password")
+            .env("BLUPS_DATA", dir.path())
+            .stdin(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(&mut blups.stdin.take().unwrap(), typed.as_bytes()).unwrap();
+        blups.wait().unwrap().success()
+    };
+    let is_set_up = || Auth::new(Store::open(dir.path()).unwrap()).is_set_up().unwrap();
+    assert!(!run("too short\n") && !is_set_up());
+    assert!(run("correct horse\n") && is_set_up());
 }
 
 #[tokio::test]
@@ -244,7 +286,7 @@ async fn tries_are_limited() {
         assert_eq!(site.login("wrong password").await.status(), 401);
     }
     assert_eq!(site.login(PASSWORD).await.status(), 429);
-    assert_eq!(site.post("/api/setup", json!({"code": "x", "password": PASSWORD})).await.status(), 429);
+    assert_eq!(site.post("/api/setup", json!({"password": PASSWORD})).await.status(), 429);
     assert_eq!(site.get("/api/history").await.status(), 200);
 }
 

@@ -51,7 +51,7 @@ for (const [scene, [headline, open]] of Object.entries(SCENES)) {
 
 test('setup and login', async ({ page, server, browser }) => {
   await page.goto(server.url)
-  await page.getByLabel('code').waitFor()
+  await page.getByText('choose a password.').waitFor()
   await expectAccessible(page)
   await setUp(page, server)
 

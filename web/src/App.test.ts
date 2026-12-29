@@ -12,18 +12,18 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-test('setup asks for the code and a password', async () => {
+test('setup asks for a new password', async () => {
   const routes: Record<string, unknown> = {
     'GET /api/session': { state: 'setup' },
-    'POST /api/setup': refuse(403, "that's not the code. it's in blups's own log."),
+    'POST /api/setup': refuse(400, 'use 10 characters or more.'),
     'GET /api/history': {},
   }
   const asked = serve(routes)
   render(App)
-  await userEvent.type(await screen.findByLabelText('code'), 'ABCD2345')
-  await userEvent.type(screen.getByLabelText('password'), 'correct horse{Enter}')
-  expect((await screen.findByRole('alert')).textContent).toBe("that's not the code. it's in blups's own log.")
-  expect(asked.at(-1)).toEqual({ route: 'POST /api/setup', body: { code: 'ABCD2345', password: 'correct horse' } })
+  await screen.findByText('choose a password.')
+  await userEvent.type(screen.getByLabelText('password'), 'horse{Enter}')
+  expect((await screen.findByRole('alert')).textContent).toBe('use 10 characters or more.')
+  expect(asked).toContainEqual({ route: 'POST /api/setup', body: { password: 'horse' } })
   routes['POST /api/setup'] = { state: 'ok' }
   await userEvent.click(screen.getByRole('button', { name: 'open the jar' }))
   await vi.waitFor(() => expect(FakeSocket.all.length).toBe(1))
@@ -44,7 +44,7 @@ test('signed out', async () => {
   FakeSocket.all[0].drop()
   expect((await screen.findByRole('status')).textContent).toBe('lost touch with the server, trying again')
   await screen.findByLabelText('password', {}, { timeout: 3000 })
-  expect(screen.queryByLabelText('code')).toBeNull()
+  expect(screen.queryByText('choose a password.')).toBeNull()
   expect(screen.queryByText("everyone's comfy."), 'nothing of the jar is left').toBeNull()
 })
 

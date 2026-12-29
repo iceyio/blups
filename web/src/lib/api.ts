@@ -111,8 +111,9 @@ const of = (key: string) => `/projects/${encodeURIComponent(key)}`
 
 export const api = {
   session: () => ask<{ state: Session }>('GET', '/session'),
-  setup: (code: string, password: string) => ask<{ state: Session }>('POST', '/setup', { code, password }),
+  setup: (password: string) => ask<{ state: Session }>('POST', '/setup', { password }),
   login: (password: string) => ask<{ state: Session }>('POST', '/login', { password }),
+  password: (current: string, password: string) => ask<void>('POST', '/password', { current, password }),
   logout: () => ask<void>('POST', '/logout'),
   history: () => ask<History>('GET', '/history'),
   logs: (key: string, range: { around?: number; from?: number; before?: number } = {}) => {

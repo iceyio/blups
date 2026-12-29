@@ -36,7 +36,6 @@ async function stop(child: ChildProcess) {
 // real blups with a fake docker scene
 export class Server {
   url = ''
-  code = ''
   private env: NodeJS.ProcessEnv = {}
   private folder = ''
   private docker?: ChildProcess
@@ -48,9 +47,9 @@ export class Server {
     this.docker = child
     this.env = Object.fromEntries(found[0].split(' ').map((pair) => pair.split(/=(.*)/s).slice(0, 2)))
     const listening = /listening on (http:\S+)\n/
-    const first = await start('blups', [], { ...this.env, BLUPS_LISTEN: '127.0.0.1:0' }, [listening, /this code: (\w+)\n/])
+    const first = await start('blups', [], { ...this.env, BLUPS_LISTEN: '127.0.0.1:0' }, [listening])
     this.blups = first.child
-    ;[this.url, this.code] = first.found
+    this.url = first.found[0]
   }
 
   stopDocker = () => stop(this.docker!)
@@ -68,7 +67,6 @@ export class Server {
 
 export async function setUp(page: Page, server: Server) {
   await page.goto(server.url)
-  await page.getByLabel('code').fill(server.code)
   await page.getByLabel('password').fill(PASSWORD)
   await page.getByRole('button', { name: 'open the jar' }).click()
   await page.locator('canvas').waitFor()

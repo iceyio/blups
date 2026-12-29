@@ -11,11 +11,8 @@ use crate::now;
 use crate::store::{Result, Store};
 
 const PASSWORD: &str = "password";
-const CODE: &str = "setup-code";
 const MIN_PASSWORD: usize = 10;
 const TRIES_PER_MINUTE: usize = 10;
-/// no 0/o or 1/l
-const ALPHABET: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 
 pub struct Auth {
     store: Store,
@@ -31,7 +28,6 @@ pub enum Refused {
     TooManyTries,
     AlreadySetUp,
     NotSetUp,
-    WrongCode,
     ShortPassword,
     WrongPassword,
     Broken,
@@ -39,7 +35,7 @@ pub enum Refused {
 
 impl From<crate::store::StoreError> for Refused {
     fn from(error: crate::store::StoreError) -> Self {
-        eprintln!("blups: login failed: {error}");
+        eprintln!("blups: {error}");
         Self::Broken
     }
 }
@@ -53,50 +49,54 @@ impl Auth {
         Ok(self.store.secret(PASSWORD)?.is_some())
     }
 
-    /// only ever printed, whoever has it can set the password
-    pub fn new_code(&self) -> Result<String> {
-        let mut random = [0; 8];
-        getrandom::fill(&mut random)?;
-        let code: String = random.iter().map(|byte| ALPHABET[*byte as usize % 32] as char).collect();
-        self.store.set_secret(CODE, Some(&hex(&digest(&code))))?;
-        Ok(code)
-    }
-
-    /// logs everyone out, returns a new setup code
-    pub fn reset(&self) -> Result<String> {
-        self.store.set_secret(PASSWORD, None)?;
+    /// used by the cli, logs everyone out
+    pub async fn set_password(&self, password: &str) -> std::result::Result<(), Refused> {
+        let hash = new_hash(password).await?;
         self.store.clear_sessions()?;
-        self.new_code()
+        Ok(self.store.set_secret(PASSWORD, Some(&hash))?)
     }
 
-    pub async fn set_up(&self, code: &str, password: &str, from: IpAddr) -> std::result::Result<String, Refused> {
+    /// first visitor sets the password
+    pub async fn set_up(&self, password: &str, from: IpAddr) -> std::result::Result<String, Refused> {
         self.count_try(from)?;
         let _alone = self.hashing.lock().await;
         if self.is_set_up()? {
             return Err(Refused::AlreadySetUp);
         }
-        // compare digests to avoid timing leaks
-        let given = hex(&digest(&code.trim().to_ascii_uppercase()));
-        if self.store.secret(CODE)? != Some(given) {
-            return Err(Refused::WrongCode);
-        }
-        if password.chars().count() < MIN_PASSWORD {
-            return Err(Refused::ShortPassword);
-        }
-        let password = password.to_string();
-        let hash = blocking(move || Ok(argon2()?.hash_password(password.as_bytes())?.to_string())).await?;
+        let hash = new_hash(password).await?;
         self.store.set_secret(PASSWORD, Some(&hash))?;
-        self.store.set_secret(CODE, None)?;
         Ok(self.new_session()?)
     }
 
     pub async fn log_in(&self, password: &str, from: IpAddr) -> std::result::Result<String, Refused> {
         self.count_try(from)?;
         let _alone = self.hashing.lock().await;
+        self.verify(password).await?;
+        Ok(self.new_session()?)
+    }
+
+    pub async fn change_password(
+        &self,
+        current: &str,
+        password: &str,
+        token: &str,
+        from: IpAddr,
+    ) -> std::result::Result<(), Refused> {
+        self.count_try(from)?;
+        let _alone = self.hashing.lock().await;
+        self.verify(current).await?;
+        let hash = new_hash(password).await?;
+        // sessions first: if the second write fails, nobody stays logged in who shouldn't
+        self.store.remove_other_sessions(&digest(token))?;
+        self.store.set_secret(PASSWORD, Some(&hash))?;
+        Ok(())
+    }
+
+    async fn verify(&self, password: &str) -> std::result::Result<(), Refused> {
         let hash = self.store.secret(PASSWORD)?.ok_or(Refused::NotSetUp)?;
         let password = password.to_string();
         let right = blocking(move || Ok(argon2()?.verify_password(password.as_bytes(), hash.as_str()).is_ok())).await?;
-        if right { Ok(self.new_session()?) } else { Err(Refused::WrongPassword) }
+        if right { Ok(()) } else { Err(Refused::WrongPassword) }
     }
 
     fn new_session(&self) -> Result<String> {
@@ -152,6 +152,14 @@ fn argon2() -> Result<Argon2<'static>> {
     Ok(Argon2::new(Algorithm::Argon2id, Version::V0x13, params))
 }
 
+async fn new_hash(password: &str) -> std::result::Result<String, Refused> {
+    if password.chars().count() < MIN_PASSWORD {
+        return Err(Refused::ShortPassword);
+    }
+    let password = password.to_string();
+    Ok(blocking(move || Ok(argon2()?.hash_password(password.as_bytes())?.to_string())).await?)
+}
+
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
     tokio::task::spawn_blocking(work).await?
 }
@@ -179,18 +187,15 @@ mod tests {
     #[tokio::test]
     async fn hash_settings() {
         let (_dir, auth) = auth();
-        let code = auth.new_code().unwrap();
-        auth.set_up(&code, "correct horse", HOME).await.unwrap();
+        auth.set_up("correct horse", HOME).await.unwrap();
         let hash = auth.store.secret(PASSWORD).unwrap().unwrap();
         assert!(hash.starts_with("$argon2id$v=19$m=7168,t=5,p=1$"), "{hash}");
-        assert_eq!(auth.store.secret(CODE).unwrap(), None, "a code works once");
     }
 
     #[tokio::test]
     async fn one_hash_at_a_time() {
         let (_dir, auth) = auth();
-        let code = auth.new_code().unwrap();
-        auth.set_up(&code, "correct horse", HOME).await.unwrap();
+        auth.set_up("correct horse", HOME).await.unwrap();
         let busy = auth.hashing.lock().await;
         let mut login = std::pin::pin!(auth.log_in("correct horse", HOME));
         assert!(tokio::time::timeout(std::time::Duration::from_millis(300), &mut login).await.is_err());
@@ -201,16 +206,16 @@ mod tests {
     #[tokio::test]
     async fn a_login_that_cannot_be_saved_ends_with_the_password() {
         let (dir, auth) = auth();
-        auth.set_up(&auth.new_code().unwrap(), "correct horse", HOME).await.unwrap();
+        auth.set_up("correct horse", HOME).await.unwrap();
         let db = rusqlite::Connection::open(dir.path().join("blups.db")).unwrap();
         db.execute_batch("DROP TABLE sessions").unwrap();
         let token = auth.log_in("correct horse", HOME).await.unwrap();
         assert!(auth.knows(&token) && !auth.knows("made up"));
-        // reset-password runs in another process
+        // set-password runs in another process
         auth.store.set_secret(PASSWORD, None).unwrap();
         assert!(!auth.knows(&token));
 
-        auth.set_up(&auth.new_code().unwrap(), "another one", HOME).await.unwrap();
+        auth.set_up("another one", HOME).await.unwrap();
         let token = auth.log_in("another one", HOME).await.unwrap();
         auth.log_out(&token).unwrap();
         assert!(!auth.knows(&token));

@@ -3,7 +3,6 @@
 
   let { setup, onopen }: { setup: boolean; onopen: () => void } = $props()
 
-  let code = $state('')
   let password = $state('')
   let error = $state('')
   let busy = $state(false)
@@ -13,7 +12,7 @@
     busy = true
     error = ''
     try {
-      await (setup ? api.setup(code, password) : api.login(password))
+      await (setup ? api.setup(password) : api.login(password))
       onopen()
     } catch (failed) {
       error = (failed as Error).message
@@ -31,11 +30,7 @@
   <form onsubmit={submit} class="grid gap-4 rounded-[46px] border-4 border-rim bg-inside px-8 pt-8 pb-9">
     <h1 class="text-3xl font-semibold">{setup ? 'hello, new jar' : 'blups'}</h1>
     {#if setup}
-      <p>blups printed a code in its own log. it shows this jar is yours.</p>
-      <label class="grid gap-1">
-        code
-        <input class="{field} uppercase" bind:value={code} required autocomplete="off" spellcheck="false" />
-      </label>
+      <p>choose a password.</p>
     {/if}
     <!-- password managers want a username -->
     <input type="text" autocomplete="username" value="blups" hidden readonly />

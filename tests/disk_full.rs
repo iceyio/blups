@@ -25,6 +25,8 @@ fn start(data: &Path) -> (Program, String) {
         .env("BLUPS_LISTEN", "127.0.0.1:0")
         .env("DOCKER_HOST", "unix:///nowhere/docker.sock")
         .stdout(Stdio::piped())
+        // stderr has to be a pipe, writing to a file would panic here
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
@@ -39,7 +41,7 @@ async fn it_starts_and_the_owner_can_log_in() {
     let data = dir.path().join("data");
     let store = Store::open(&data).unwrap();
     let auth = Auth::new(store.clone());
-    auth.set_up(&auth.new_code().unwrap(), "correct horse", [127, 0, 0, 1].into()).await.unwrap();
+    auth.set_up("correct horse", [127, 0, 0, 1].into()).await.unwrap();
     // left open so there's something to write on start
     let incident = Incident {
         id: 7,

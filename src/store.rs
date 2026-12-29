@@ -322,6 +322,11 @@ impl Store {
         Ok(())
     }
 
+    pub fn remove_other_sessions(&self, hash: &[u8]) -> Result<()> {
+        self.db().execute("DELETE FROM sessions WHERE hash != ?", [hash])?;
+        Ok(())
+    }
+
     pub fn clear_sessions(&self) -> Result<()> {
         self.db().execute("DELETE FROM sessions", [])?;
         Ok(())
@@ -470,7 +475,7 @@ mod tests {
         store.add_minute(&incident(1, 1).project, &minute(NOW + 60_000, None)).unwrap();
         drop(store);
         let store = Store::open(&dir.path().join("data")).unwrap();
-        // no cleanup in open, `blups reset-password` runs next to a live blups
+        // no cleanup in open, `blups set-password` runs next to a live blups
         assert_eq!(store.incident(NOW).unwrap().unwrap().end, None);
         store.end_left_open().unwrap();
         assert_eq!(store.incident(NOW).unwrap().unwrap().end, Some(NOW + 60_000));

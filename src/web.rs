@@ -75,7 +75,6 @@ impl From<Refused> for Failure {
             Refused::TooManyTries => Self(StatusCode::TOO_MANY_REQUESTS, "too many tries. wait a minute."),
             Refused::AlreadySetUp => Self(StatusCode::CONFLICT, "there is a password already."),
             Refused::NotSetUp => Self(StatusCode::CONFLICT, "there is no password yet."),
-            Refused::WrongCode => Self(StatusCode::FORBIDDEN, "that's not the code. it's in blups's own log."),
             Refused::ShortPassword => Self(StatusCode::BAD_REQUEST, "use 10 characters or more."),
             Refused::WrongPassword => Self(StatusCode::UNAUTHORIZED, "that's not the password."),
             Refused::Broken => {
@@ -92,6 +91,7 @@ pub fn router(handle: Handle, auth: Arc<Auth>) -> Router {
     let app = Arc::new(App { handle, auth });
     let private = Router::new()
         .route("/logout", post(logout))
+        .route("/password", post(change_password))
         .route("/live", get(live))
         .route("/history", get(history))
         .route("/projects/{key}", patch(change))
@@ -184,12 +184,6 @@ async fn session(State(app): Shared, headers: HeaderMap) -> Answer<Response> {
     Ok(Json(json!({"state": state})).into_response())
 }
 
-#[derive(Deserialize)]
-struct Setup {
-    code: String,
-    password: String,
-}
-
 fn visitor(peer: IpAddr, headers: &HeaderMap) -> IpAddr {
     let peer = peer.to_canonical();
     let near = match peer {
@@ -208,8 +202,8 @@ fn visitor(peer: IpAddr, headers: &HeaderMap) -> IpAddr {
     }
 }
 
-async fn setup(State(app): Shared, peer: Peer, headers: HeaderMap, Json(body): Json<Setup>) -> Answer<Response> {
-    let token = app.auth.set_up(&body.code, &body.password, visitor(peer.0.ip(), &headers)).await?;
+async fn setup(State(app): Shared, peer: Peer, headers: HeaderMap, Json(body): Json<Login>) -> Answer<Response> {
+    let token = app.auth.set_up(&body.password, visitor(peer.0.ip(), &headers)).await?;
     Ok(with_cookie(&headers, &token, SESSION_LIFE / 1000))
 }
 
@@ -229,6 +223,23 @@ async fn logout(State(app): Shared, headers: HeaderMap, Extension(token): Extens
     *response.status_mut() = StatusCode::NO_CONTENT;
     *response.body_mut() = Default::default();
     Ok(response)
+}
+
+#[derive(Deserialize)]
+struct NewPassword {
+    current: String,
+    password: String,
+}
+
+async fn change_password(
+    State(app): Shared,
+    peer: Peer,
+    headers: HeaderMap,
+    Extension(token): Extension<Token>,
+    Json(body): Json<NewPassword>,
+) -> Answer<StatusCode> {
+    app.auth.change_password(&body.current, &body.password, &token.0, visitor(peer.0.ip(), &headers)).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 fn cbor(value: &impl Serialize) -> Message {
