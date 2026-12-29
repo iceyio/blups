@@ -4,6 +4,7 @@
   import { bytes } from '../lib/format'
   import { arrange, draw, LITTLE, marks, readTheme, type Scene } from '../lib/jar/draw'
   import { JarSim, shape } from '../lib/jar/physics'
+  import { theme } from '../lib/theme.svelte'
 
   type Props = {
     snapshot: Snapshot
@@ -58,8 +59,14 @@
   $effect(() => {
     const g = canvas.getContext('2d')
     if (!g) return
-    const theme = readTheme(canvas)
-    paint = (blink = false) => draw(g, sim!, theme, { scene, snapshot, selected, blink })
+    let colors = readTheme(canvas)
+    paint = (blink = false) => draw(g, sim!, colors, { scene, snapshot, selected, blink })
+
+    $effect(() => {
+      void theme.name
+      colors = readTheme(canvas)
+      if (sim) paint()
+    })
 
     const sizes = new ResizeObserver(() => {
       const sharpness = Math.min(2, devicePixelRatio || 1)
@@ -71,7 +78,7 @@
     untrack(() => sizes.observe(tank))
 
     // canvas doesn't wait for fonts
-    document.fonts?.load(`600 16px ${theme.font}`).then(show, () => {})
+    document.fonts?.load(`600 16px ${colors.font}`).then(show, () => {})
 
     let open: ReturnType<typeof setTimeout>
     const blinking = setInterval(() => {
@@ -155,8 +162,10 @@
 </script>
 
 <div class="flex min-h-0 flex-col pr-14.5">
-  <div class="mx-auto h-7.5 w-[74%] flex-none rounded-t-[10px] rounded-b-sm bg-lid"></div>
-  <div class="mx-auto h-4 w-[68%] flex-none border-x-4 border-rim bg-inside"></div>
+  <div class="mx-auto h-7.5 w-[74%] flex-none rounded-t-[10px] rounded-b-sm bg-lid inset-shadow-[0_-9px_0] inset-shadow-shade/20">
+    <div class="mt-1.75 ml-4 h-1.5 w-1/4 rounded-full bg-shine/60"></div>
+  </div>
+  <div class="mx-auto h-4 w-[68%] flex-none border-x-4 border-rim bg-inside inset-shadow-[0_7px_0] inset-shadow-shade/15"></div>
   <div class="relative min-h-0 flex-1 rounded-t-[46px] rounded-b-[54px] border-4 border-rim bg-inside">
     <div bind:this={tank} class={['absolute inset-0 overflow-hidden rounded-t-[42px] rounded-b-[50px]', !snapshot.dockerOk && 'grayscale']}>
       <!-- still lets phones scroll -->
@@ -169,6 +178,10 @@
         onpointerup={letGo}
         onpointercancel={release}
       ></canvas>
+      <!-- glass, on top of the jellies -->
+      <div class="pointer-events-none absolute inset-0 rounded-t-[42px] rounded-b-[50px] inset-shadow-[-13px_-9px_0] inset-shadow-shade/10"></div>
+      <div class="pointer-events-none absolute top-12 left-3.5 h-22 w-2 rounded-full bg-shine/30"></div>
+      <div class="pointer-events-none absolute top-37 left-3.5 h-4 w-2 rounded-full bg-shine/30"></div>
     </div>
     {#each marks(snapshot.host.memTotal) as mark (mark)}
       <div data-mark class="absolute left-full w-4 border-t-3 border-rim" style:bottom="{(mark / snapshot.host.memTotal) * 100}%">

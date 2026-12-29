@@ -68,7 +68,7 @@ export class Server {
 export async function setUp(page: Page, server: Server) {
   await page.goto(server.url)
   await page.getByLabel('password').fill(PASSWORD)
-  await page.getByRole('button', { name: 'open the jar' }).click()
+  await page.getByRole('button', { name: 'set password' }).click()
   await page.locator('canvas').waitFor()
 }
 

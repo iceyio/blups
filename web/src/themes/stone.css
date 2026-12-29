@@ -1,0 +1,14 @@
+:root[data-theme='stone'] {
+  --color-page: #d2d7d4;
+  --color-ink: #1d2725;
+  --color-soft: #4a5754;
+  --color-inside: #fafbf9;
+  --color-rim: #1d2725;
+  --color-on-jelly: #141c1a;
+  --color-bad: #b3170f;
+  --color-mark-ink: #1d2725;
+  --color-sand: #dccfbb;
+  --color-little: #dccfbb;
+  --color-shade: #1d2725;
+  --color-jelly-1: #ffa347;
+}

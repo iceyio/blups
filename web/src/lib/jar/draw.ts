@@ -97,7 +97,7 @@ export function fit(text: string, width: number, measure: (text: string) => numb
   return letters.slice(0, fits).join('') + '…'
 }
 
-const COLORS = ['ink', 'soft', 'on-jelly', 'sand', 'shine', 'jelly-0', 'jelly-1', 'jelly-2', 'jelly-3', 'jelly-4'] as const
+const COLORS = ['ink', 'soft', 'on-jelly', 'sand', 'little', 'shine', 'jelly-0', 'jelly-1', 'jelly-2', 'jelly-3', 'jelly-4'] as const
 export type Theme = Record<(typeof COLORS)[number], string> & { font: string }
 
 // canvas can't read css variables
@@ -108,7 +108,7 @@ export function readTheme(element: Element): Theme {
 }
 
 // 60x32 grid
-const FACES = {
+export const FACES = {
   smile: 'M23 18q7 8 14 0',
   sleepy: 'M7 10q6 6 12 0M41 10q6 6 12 0',
   stuffed: 'M8 5l9 6-9 6M52 5l-9 6 9 6M22 24q4-4 8 0t8 0',
@@ -167,7 +167,7 @@ function drawBody(g: CanvasRenderingContext2D, { points }: Body, look: Look, pxP
     g.restore()
     return
   }
-  g.fillStyle = look.color === null ? theme.sand : theme[`jelly-${look.color % 5}` as keyof Theme]
+  g.fillStyle = look.color === null ? theme.little : theme[`jelly-${look.color % 5}` as keyof Theme]
   g.fill()
   if (chosen) {
     g.lineWidth = 4

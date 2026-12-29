@@ -49,6 +49,43 @@ for (const [scene, [headline, open]] of Object.entries(SCENES)) {
   })
 }
 
+for (const theme of ['butter', 'sky', 'stone', 'pink', 'night']) {
+  test(`settings in ${theme}`, async ({ page, server }, info) => {
+    await setUp(page, server)
+    await page.getByRole('button', { name: /^discourse/ }).waitFor()
+    for (const width of [1360, 390]) {
+      await page.setViewportSize({ width, height: 860 })
+      const menu = page.getByRole('button', { name: 'menu' })
+      await menu.click()
+      await expectAccessible(page)
+      await page.getByRole('button', { name: 'settings' }).click()
+      await page.getByRole('radio', { name: theme }).check()
+      await expect(page.getByRole('dialog')).toBeInViewport({ ratio: 1 })
+      await expectAccessible(page)
+      await page.screenshot({ path: info.outputPath(`${theme}-${width}-settings.png`) })
+      await page.keyboard.press('Escape')
+      await expect(menu, 'the focus is back').toBeFocused()
+      await page.getByRole('button', { name: /^discourse/ }).click()
+      await expect(page.getByRole('log')).toHaveAttribute('aria-busy', 'false')
+      await settled(page)
+      await expectAccessible(page)
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width)
+      await page.screenshot({ path: info.outputPath(`${theme}-${width}.png`) })
+      await page.getByRole('button', { name: 'all projects' }).click()
+    }
+    await page.reload()
+    await expect(page.locator('html')).toHaveAttribute('data-theme', theme)
+    await page.getByRole('button', { name: 'menu' }).click()
+    await page.getByRole('button', { name: 'sign out' }).click()
+    await expect(page.getByLabel('password')).toBeFocused()
+    await expectAccessible(page)
+    await page.screenshot({ path: info.outputPath(`${theme}-login.png`) })
+    await page.getByLabel('password').fill(PASSWORD)
+    await page.getByRole('button', { name: 'sign in' }).click()
+    await page.locator('canvas').waitFor()
+  })
+}
+
 test('setup and login', async ({ page, server, browser }) => {
   await page.goto(server.url)
   await page.getByText('choose a password.').waitFor()
@@ -58,12 +95,12 @@ test('setup and login', async ({ page, server, browser }) => {
   const other = await (await browser.newContext({ viewport: { width: 390, height: 844 } })).newPage()
   await other.goto(server.url)
   await other.getByLabel('password').fill('not the password')
-  await other.getByRole('button', { name: 'open the jar' }).click()
+  await other.getByRole('button', { name: 'sign in' }).click()
   await other.getByRole('alert').waitFor()
   await expectAccessible(other)
   expect(await other.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
   await other.getByLabel('password').fill(PASSWORD)
-  await other.getByRole('button', { name: 'open the jar' }).click()
+  await other.getByRole('button', { name: 'sign in' }).click()
   await expect(other.getByRole('heading', { level: 1 })).toHaveText("everyone's comfy.")
   await other.context().close()
 })

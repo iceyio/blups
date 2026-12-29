@@ -1,5 +1,9 @@
 @import 'tailwindcss';
-@import './themes/soda.css';
+@import './themes/butter.css';
+@import './themes/sky.css';
+@import './themes/stone.css';
+@import './themes/pink.css';
+@import './themes/night.css';
 
 @theme {
   --breakpoint-wide: 860px;
@@ -25,11 +29,28 @@
   .button-main {
     @apply bg-ink text-inside;
   }
+  .menu-item {
+    @apply block w-full rounded-xl px-3 py-2 text-left font-medium;
+    &:hover {
+      @apply bg-page/50;
+    }
+    &[aria-pressed='true'] {
+      @apply bg-ink text-inside;
+    }
+  }
+  .field {
+    @apply w-full rounded-xl border-2 border-rim bg-inside px-3 py-1.5;
+  }
   .link {
     @apply font-medium underline underline-offset-2;
   }
   :focus-visible {
     outline: 3px solid var(--color-ink);
     outline-offset: 2px;
+  }
+  /* already have a border, so thicken it instead of adding a ring */
+  input:not([type='radio']):focus-visible {
+    outline-width: 5px;
+    outline-offset: -3px;
   }
 }

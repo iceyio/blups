@@ -5,6 +5,15 @@ import type { ContainerNow, ProjectNow, Snapshot } from './api'
 
 // jsdom can't scroll
 HTMLElement.prototype.scrollIntoView ??= () => {}
+// or show popovers
+HTMLElement.prototype.hidePopover ??= () => {}
+HTMLDialogElement.prototype.showModal ??= function () {
+  this.open = true
+}
+HTMLDialogElement.prototype.close ??= function () {
+  this.open = false
+  this.dispatchEvent(new Event('close'))
+}
 
 export const project = (key: string, mem: number, more: Partial<ProjectNow> = {}): ProjectNow => ({
   key,

@@ -1,0 +1,15 @@
+:root[data-theme='night'] {
+  color-scheme: dark;
+  --color-page: #1e2740;
+  --color-ink: #f2eee3;
+  --color-soft: #aeb7cd;
+  --color-inside: #2d3757;
+  --color-rim: #f2eee3;
+  --color-on-jelly: #131a2b;
+  --color-bad: #ff9c88;
+  --color-mark-ink: #1e2740;
+  --color-sand: #4b5474;
+  --color-little: #d3c7ae;
+  --color-shade: #080c18;
+  --color-jelly-1: #ffa347;
+}

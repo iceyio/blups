@@ -25,9 +25,34 @@ test('setup asks for a new password', async () => {
   expect((await screen.findByRole('alert')).textContent).toBe('use 10 characters or more.')
   expect(asked).toContainEqual({ route: 'POST /api/setup', body: { password: 'horse' } })
   routes['POST /api/setup'] = { state: 'ok' }
-  await userEvent.click(screen.getByRole('button', { name: 'open the jar' }))
+  await userEvent.click(screen.getByRole('button', { name: 'set password' }))
   await vi.waitFor(() => expect(FakeSocket.all.length).toBe(1))
   expect(screen.queryByLabelText('password')).toBeNull()
+})
+
+test('a password chosen elsewhere turns the setup into a login', async () => {
+  const routes: Record<string, unknown> = {
+    'GET /api/session': { state: 'setup' },
+    'POST /api/setup': refuse(409, 'there is a password already.'),
+  }
+  serve(routes)
+  render(App)
+  await screen.findByText('choose a password.')
+  routes['GET /api/session'] = { state: 'login' }
+  await userEvent.type(screen.getByLabelText('password'), 'correct horse{Enter}')
+  await vi.waitFor(() => expect(screen.queryByText('choose a password.')).toBeNull())
+  expect(screen.getByRole('alert').textContent).toBe('there is a password already.')
+})
+
+test('coming back to an old setup page', async () => {
+  const routes: Record<string, unknown> = { 'GET /api/session': { state: 'setup' } }
+  serve(routes)
+  render(App)
+  await screen.findByText('choose a password.')
+  routes['GET /api/session'] = { state: 'login' }
+  window.dispatchEvent(new Event('focus'))
+  await vi.waitFor(() => expect(screen.queryByText('choose a password.')).toBeNull())
+  screen.getByLabelText('password')
 })
 
 test('signed out', async () => {
@@ -46,6 +71,16 @@ test('signed out', async () => {
   await screen.findByLabelText('password', {}, { timeout: 3000 })
   expect(screen.queryByText('choose a password.')).toBeNull()
   expect(screen.queryByText("everyone's comfy."), 'nothing of the jar is left').toBeNull()
+})
+
+test('the password can be typed at once, and typed over when it was wrong', async () => {
+  serve({ 'GET /api/session': { state: 'login' }, 'POST /api/login': refuse(401, "that's not the password.") })
+  render(App)
+  const field = (await screen.findByLabelText('password')) as HTMLInputElement
+  expect(document.activeElement).toBe(field)
+  await userEvent.keyboard('wrong horse{Enter}')
+  await screen.findByRole('alert')
+  expect([document.activeElement, field.selectionStart, field.selectionEnd]).toEqual([field, 0, 11])
 })
 
 const inside = async (projects: ProjectNow[], more: Partial<Snapshot> = {}, routes: Record<string, unknown> = {}) => {
@@ -95,6 +130,43 @@ test('an open project takes the place of the list, and the focus goes along', as
   expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'discourse' }))
   await userEvent.click(back())
   expect(document.activeElement).toBe(row('discourse'))
+})
+
+test('log out, and every login starts with all projects', async () => {
+  const { asked, routes } = await inside([project('gitea', 5e8), project('discourse', 2e8)], {}, {
+    'POST /api/logout': refuse(500, 'something went wrong.'),
+    'POST /api/login': { state: 'ok' },
+  })
+  await userEvent.click(row('gitea'))
+  await userEvent.click(screen.getByRole('button', { name: 'sign out', hidden: true }))
+  expect(screen.queryByLabelText('password')).toBeNull()
+  routes['POST /api/logout'] = new Response(null, { status: 204 })
+  await userEvent.click(screen.getByRole('button', { name: 'sign out', hidden: true }))
+  await userEvent.type(await screen.findByLabelText('password'), 'correct horse{Enter}')
+  // gitea's logs had one too
+  const lives = () => FakeSocket.all.filter(({ url }) => String(url).endsWith('/api/live'))
+  await vi.waitFor(() => expect(lives().length).toBe(2))
+  lives()[1].open()
+  lives()[1].say(snapshot([project('gitea', 5e8), project('discourse', 2e8)]))
+  await vi.waitFor(() => expect(row('discourse')).toBeTruthy())
+  expect([panel('gitea'), location.hash]).toEqual([null, ''])
+  expect(asked.filter(({ route }) => route === 'POST /api/logout').length).toBe(2)
+})
+
+// jsdom can't open popovers
+test('settings: theme and password', async () => {
+  const { asked, routes } = await inside([project('gitea', 5e8)], {}, { 'POST /api/password': refuse(401, "that's not the password.") })
+  await userEvent.click(screen.getByRole('button', { name: 'settings', hidden: true }))
+  await userEvent.click(screen.getByRole('radio', { name: 'night' }))
+  expect([document.documentElement.dataset.theme, localStorage.getItem('theme')]).toEqual(['night', 'night'])
+  await userEvent.type(screen.getByLabelText('current password'), 'wrong horse')
+  await userEvent.type(screen.getByLabelText('new password'), 'battery staple{Enter}')
+  expect((await screen.findByRole('alert')).textContent).toBe("that's not the password.")
+  routes['POST /api/password'] = new Response(null, { status: 204 })
+  await userEvent.click(screen.getByRole('button', { name: 'change password' }))
+  await screen.findByText('password changed. other devices are signed out.')
+  expect(asked.at(-1)?.body).toEqual({ current: 'wrong horse', password: 'battery staple' })
+  expect((screen.getByLabelText('new password') as HTMLInputElement).value).toBe('')
 })
 
 test('a reload opens the same project', async () => {

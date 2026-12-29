@@ -6,6 +6,7 @@
   import Jar from './components/Jar.svelte'
   import Panel from './components/Panel.svelte'
   import ProjectList from './components/ProjectList.svelte'
+  import Settings from './components/Settings.svelte'
   import { api, type Elsewhere as Other, type Session } from './lib/api'
   import { live } from './lib/live.svelte'
 
@@ -13,6 +14,7 @@
   let unreachable = $state(false)
   let elsewhere = $state.raw<Other[]>([])
   let selected = $state(fromAddress())
+  let settings = $state(false)
   let list = $state<ProjectList>()
   let panel = $state<HTMLElement>()
 
@@ -30,6 +32,24 @@
     }
   }
   check()
+
+  function enter() {
+    selected = null
+    history.replaceState(null, '', location.pathname)
+    session = 'ok'
+  }
+
+  async function leave() {
+    try {
+      await api.logout()
+      session = 'login'
+    } catch {
+      check()
+    }
+  }
+
+  // someone may have set a password in the meantime
+  const recheck = () => session === 'setup' && check()
 
   $effect(() => {
     if (session === 'ok') return live.start(check)
@@ -80,7 +100,7 @@
 </script>
 
 <!-- back/forward and typed urls -->
-<svelte:window onpopstate={() => (selected = fromAddress())} />
+<svelte:window onpopstate={() => (selected = fromAddress())} onfocus={recheck} />
 
 {#if unreachable || !live.connected}
   <p role="status" class="fixed inset-x-0 top-0 z-10 bg-mark px-4 py-1.5 text-center font-medium text-mark-ink">
@@ -94,7 +114,7 @@
       class="mx-auto grid max-w-400 grid-cols-[minmax(0,1fr)] gap-x-14 gap-y-5 px-4 py-4.5 wide:h-dvh wide:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)] wide:grid-rows-[auto_minmax(0,1fr)] wide:gap-y-0 wide:px-11 wide:pt-6.5 wide:pb-7.5"
     >
       <div class="wide:col-start-2">
-        <Headline text={snapshot.headline} host={snapshot.host} />
+        <Headline text={snapshot.headline} host={snapshot.host} onsettings={() => (settings = true)} onlogout={leave} />
         {#if !snapshot.dockerOk}
           <p class="mb-3">is docker running, and may blups use its socket? it keeps trying.</p>
         {:else if !snapshot.memKnown}
@@ -129,7 +149,8 @@
         </div>
       {/if}
     </main>
+    {#if settings}<Settings onclose={() => (settings = false)} />{/if}
   {/if}
 {:else if session}
-  <Entry setup={session === 'setup'} onopen={() => (session = 'ok')} />
+  <Entry setup={session === 'setup'} onopen={enter} onrefused={recheck} />
 {/if}

@@ -1,0 +1,15 @@
+:root[data-theme='sky'] {
+  --color-page: #b5d0e8;
+  --color-ink: #15273c;
+  --color-soft: #3a5068;
+  --color-inside: #f6fafd;
+  --color-rim: #15273c;
+  --color-on-jelly: #0f1c2c;
+  --color-bad: #a3130c;
+  --color-mark-ink: #15273c;
+  --color-sand: #dccfb6;
+  --color-little: #dccfb6;
+  --color-shade: #15273c;
+  --color-jelly-1: #ffa347;
+  --color-jelly-2: #2fb0ba;
+}

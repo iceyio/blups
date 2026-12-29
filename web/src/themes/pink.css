@@ -1,0 +1,14 @@
+:root[data-theme='pink'] {
+  --color-page: #f7bfcd;
+  --color-ink: #47142b;
+  --color-soft: #7a3f57;
+  --color-inside: #fff4f1;
+  --color-rim: #47142b;
+  --color-on-jelly: #2f0f1d;
+  --color-bad: #b3170f;
+  --color-mark-ink: #47142b;
+  --color-sand: #e9c9b8;
+  --color-little: #e9c9b8;
+  --color-shade: #47142b;
+  --color-jelly-1: #ffa347;
+}
