@@ -26,7 +26,7 @@
   }
 </script>
 
-<!-- same jelly as the icon, cut off by the page -->
+<!-- one big jelly, cut off by the page -->
 <main class="flex min-h-dvh flex-col items-center justify-center overflow-hidden px-4 pt-22 pb-14 text-on-jelly wide:pt-40">
   <div class="relative w-full max-w-74 wide:max-w-92">
     <svg

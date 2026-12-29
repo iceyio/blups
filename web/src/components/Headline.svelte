@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { Host } from '../lib/api'
   import { bytes, since } from '../lib/format'
+  import Logo from './Logo.svelte'
   import Menu from './Menu.svelte'
 
   type Props = { text: string; host: Host; now: number; onsettings: () => void; onlogout: () => void }
@@ -17,7 +18,7 @@
 
 <header class="mb-4">
   <div class="flex flex-wrap items-center gap-x-4">
-    <h1 class="text-2xl font-semibold">blups</h1>
+    <h1><Logo class="h-10" /></h1>
     <!-- own line on phones -->
     <span class="order-last basis-full text-soft wide:order-none wide:ml-auto wide:basis-auto">ram {ram}, cpu {Math.round(host.cpuPct)}%, disk {Math.round(host.diskPct)}%{host.booted === null ? '' : `, up ${since(host.booted, now)}`}</span>
     <Menu label="menu" class="-mr-3 ml-auto grid size-9.5 flex-none place-content-center rounded-full hover:bg-inside/60 wide:ml-0">
