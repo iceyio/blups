@@ -220,10 +220,10 @@ impl Handle {
             return Ok(lines);
         };
         // docker applies `tail` before `until`, so widen the window until there's enough
-        let mut window = 5 * MINUTE;
-        loop {
+        for window in [Some(5 * MINUTE), Some(60 * MINUTE), Some(24 * 60 * MINUTE), None] {
             lines.clear();
-            let query = LogQuery { since: Some(before - window), until: Some(before), ..Default::default() };
+            let since = window.map(|w| before.saturating_sub(w).max(c.created));
+            let query = LogQuery { since, until: Some(before), ..Default::default() };
             let read = self.shared.read(c, query, |line| {
                 if line.at < before {
                     lines.push_back(line);
@@ -234,11 +234,11 @@ impl Handle {
                 true
             });
             read.await?;
-            if lines.len() >= limit || before - window <= c.created {
+            if lines.len() >= limit || since.is_none_or(|since| since <= c.created) {
                 return Ok(lines);
             }
-            window *= 2;
         }
+        Ok(lines)
     }
 
     /// also picks up containers that join later

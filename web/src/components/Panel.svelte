@@ -107,6 +107,7 @@
     const incident = chosen ?? (await known.catch(() => [])).find(({ start }) => start === marker)
     if (!incident) return []
     const { at } = markOf(incident)
+    if (!chosen && found.length && found[0].at > at) return []
     const { id, container } = incident
     // no container to compare, so check for lines near the alert
     const has = (line: LogLine) => (container === null ? line.at >= at - AROUND : line.container === container)
@@ -236,7 +237,17 @@
   <div class={['mt-6 flex flex-col', (project || chosen) && 'wide:min-h-64 wide:flex-1']}>
     {#if project || chosen}
       {#key jumps}
-        <Logs {projectKey} marker={chosen ? markOf(chosen) : markerNow} jump={chosen !== null} {savedLines} gone={!project} several={containers.length > 1} />
+        <Logs
+          {projectKey}
+          marker={chosen ? markOf(chosen) : markerNow}
+          jump={chosen !== null}
+          {savedLines}
+          gone={!project}
+          several={containers.length > 1}
+          onlatest={() => {
+            if (project) chosen = null
+          }}
+        />
       {/key}
     {:else}
       {@render alertList()}

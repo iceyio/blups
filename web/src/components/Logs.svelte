@@ -17,8 +17,9 @@
     gone?: boolean
     // more than one container, reserves space for the filter
     several?: boolean
+    onlatest?: () => void
   }
-  let { projectKey, marker, jump = false, savedLines, gone = false, several = false }: Props = $props()
+  let { projectKey, marker, jump = false, savedLines, gone = false, several = false, onlatest }: Props = $props()
 
   const ALL = ''
 
@@ -42,7 +43,7 @@
     if (marker && (feed.lines.length || !(feed.busy || feed.error))) {
       const place = visible.findIndex((line) => 'at' in line && line.at >= marker.at)
       // if it's first, it probably belongs further up
-      if (jump || place !== 0 || !feed.hasOlder) visible.splice(place < 0 ? visible.length : place, 0, { id: 'marker' })
+      if (!startAtEnd || place !== 0 || !feed.hasOlder) visible.splice(place < 0 ? visible.length : place, 0, { id: 'marker' })
     }
     return visible
   })
@@ -115,6 +116,7 @@
 
   function latest() {
     startAtEnd = atEnd = true
+    onlatest?.()
     // the button disappears, keep the focus
     list.focus({ preventScroll: true })
     if (feed.paused) return load()

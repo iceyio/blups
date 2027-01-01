@@ -151,6 +151,7 @@ pub struct KnownProject {
     pub key: String,
     pub name: String,
     pub hidden: bool,
+    pub has_url: bool,
     pub speed_generation: u64,
 }
 
@@ -523,6 +524,9 @@ impl World {
             speed.fails += 1;
             if speed.proven && speed.fails == 2 {
                 let since = speed.failing_since;
+                speed.last3.clear();
+                speed.slow_since = None;
+                project.close(|open| open.incident.kind == Kind::Slow, since, out);
                 let open = project.begin(key, Kind::NotAnswering, since, &mut self.last_id);
                 self.collect.push(open.logs_around());
                 out.push(Effect::Save(open.incident.clone()));
@@ -650,6 +654,7 @@ impl World {
             key: key.clone(),
             name: project.name(key),
             hidden: project.hidden(),
+            has_url: project.speed.url.is_some(),
             speed_generation: project.speed.generation,
         };
         self.projects.iter().map(known).collect()

@@ -92,7 +92,8 @@ test('history grows with the page open', async () => {
   serve({ 'GET /api/history': { gitea: [minute] } })
   stop = live.start(() => {})
   await later(0)
-  const say = (at: number, mem: number) => FakeSocket.all[0].say(snapshot([project('gitea', mem), project('new', 1)], { at }))
+  const say = (at: number, mem: number) =>
+    FakeSocket.all[0].say(snapshot([project('gitea', mem), project('new', 1), project('off', 0, { presence: 'stopped' })], { at }))
   say(30_000, 6)
   expect(live.history).toEqual({ gitea: [minute], new: [{ at: 30_000, mem: 1, cpu: 1, ms: 90, slow: false }] })
   say(61_000, 7)

@@ -86,7 +86,7 @@ fn handle(shared: &Shared, work: DbWork) -> Result<(), StoreError> {
         }
         DbWork::SaveIncident(incident) => store.save_incident(&incident),
         DbWork::EndIncident { id, at } => store.end_incident(id, at),
-        DbWork::AddMinute { project, minute } => store.add_minute(&project, &minute),
+        DbWork::AddMinute { .. } => unreachable!("batched in handle_batch"),
         DbWork::ForgetSpeed(project) => store.forget_speed(&project),
         DbWork::SaveLines(id, lines) => store.set_lines(id, &lines),
         DbWork::RefreshUsual { project, generation } => {
@@ -100,4 +100,73 @@ fn handle(shared: &Shared, work: DbWork) -> Result<(), StoreError> {
 pub(super) fn with_color(store: &Store, project: &str, settings: Settings) -> Settings {
     let color = settings.color.or_else(|| store.palette(project).ok());
     Settings { color, ..settings }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::sync::{mpsc, watch};
+
+    use super::*;
+    use crate::config::{Config, Endpoint};
+    use crate::docker::Docker;
+    use crate::speed::client;
+
+    fn shared() -> (tempfile::TempDir, Arc<Shared>, mpsc::UnboundedReceiver<super::super::Message>) {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let (messages, inbox) = mpsc::unbounded_channel();
+        let (db, _) = mpsc::unbounded_channel();
+        let shared = Arc::new(Shared {
+            docker: Docker::new(Endpoint::Unix(dir.path().join("docker.sock"))),
+            store: Store::open(&data).unwrap(),
+            client: client().unwrap(),
+            config: Config {
+                docker: Endpoint::Unix("/nowhere".into()),
+                data,
+                proc: "/proc".into(),
+                listen: String::new(),
+            },
+            messages,
+            db,
+            listed: watch::Sender::default(),
+            watchers: watch::Sender::default(),
+            relist: Default::default(),
+            tails: Default::default(),
+        });
+        (dir, shared, inbox)
+    }
+
+    fn minute(at: Ms, ms: Option<u32>) -> Minute {
+        Minute { at, mem: 100, cpu: 1.0, ms, slow: false }
+    }
+
+    #[test]
+    fn flushes_minutes_before_forget_speed() {
+        let (_dir, shared, _inbox) = shared();
+        let t = 1_800_000_000_000;
+        let batch = vec![
+            DbWork::AddMinute { project: "gitea".into(), minute: minute(t, Some(100)) },
+            DbWork::AddMinute { project: "gitea".into(), minute: minute(t + 60_000, Some(120)) },
+            DbWork::ForgetSpeed("gitea".into()),
+            DbWork::AddMinute { project: "gitea".into(), minute: minute(t + 120_000, Some(50)) },
+        ];
+        handle_batch(&shared, batch).unwrap();
+        let saved = shared.store.minutes("gitea", 0).unwrap();
+        let times: Vec<_> = saved.iter().map(|m| (m.at, m.ms)).collect();
+        assert_eq!(times, [(t, None), (t + 60_000, None), (t + 120_000, Some(50))]);
+    }
+
+    #[test]
+    fn continues_batch_after_write_error() {
+        let (dir, shared, mut inbox) = shared();
+        let db = rusqlite::Connection::open(dir.path().join("data").join("blups.db")).unwrap();
+        db.execute_batch("DROP TABLE minutes").unwrap();
+        let batch = vec![
+            DbWork::AddMinute { project: "gitea".into(), minute: minute(1, Some(10)) },
+            DbWork::LoadProject("gitea".into()),
+        ];
+        assert!(handle_batch(&shared, batch).is_err());
+        let first = inbox.try_recv().unwrap();
+        assert!(matches!(first, super::super::Message::Input(Input::Settings { project, .. }) if project == "gitea"));
+    }
 }

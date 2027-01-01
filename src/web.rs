@@ -21,7 +21,7 @@ use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep};
 
 use crate::auth::{Auth, Refused};
 use crate::docker::{DockerError, LogLine};
-use crate::model::{Incident, Minute, Settings};
+use crate::model::{Incident, Minute};
 use crate::runner::{Elsewhere, Handle, Logs};
 use crate::speed::valid_url;
 use crate::store::{COLORS, SESSION_LIFE, StoreError};
@@ -338,7 +338,7 @@ struct Range {
 async fn logs(State(app): Shared, Path(key): Path<String>, Query(range): Query<Range>) -> Answer<Response> {
     let read = |from, before, limit| app.handle.logs(&key, from, before, limit);
     let found = if let Some(at) = range.around {
-        let mut before = read(Some(at - BEFORE_MARKER), Some(at), LINES_FROM / 2).await?;
+        let mut before = read(Some(at.saturating_sub(BEFORE_MARKER)), Some(at), LINES_FROM / 2).await?;
         if before.lines.is_empty() {
             before = read(None, Some(at), LINES).await?;
         }
@@ -416,30 +416,36 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(from: D) -> Result<Op
 async fn change(State(app): Shared, Path(key): Path<String>, Json(change): Json<Change>) -> Answer<Response> {
     let refuse = |why| Err(Failure(StatusCode::BAD_REQUEST, why));
     let text = |given: Option<String>| given.map(|text| text.trim().to_string()).filter(|text| !text.is_empty());
-    let project = key.clone();
-    let mut settings: Settings = app.handle.with_store(move |store| store.settings(&project)).await?;
-    if let Some(name) = change.name {
-        settings.name = text(name);
-        if settings.name.as_ref().is_some_and(|name| name.chars().count() > MAX_NAME) {
-            return refuse("that name is too long. 80 characters is the most.");
-        }
+    let name = change.name.map(text);
+    if name.as_ref().and_then(Option::as_deref).is_some_and(|name| name.chars().count() > MAX_NAME) {
+        return refuse("that name is too long. 80 characters is the most.");
     }
-    if let Some(url) = change.url {
-        settings.url = text(url);
-        if settings.url.as_ref().is_some_and(|url| valid_url(url).is_none()) {
-            return refuse("that's not a web address. it starts with http:// or https://.");
-        }
+    let url = change.url.map(text);
+    if url.as_ref().and_then(Option::as_deref).is_some_and(|url| valid_url(url).is_none()) {
+        return refuse("that's not a web address. it starts with http:// or https://.");
     }
-    if let Some(color) = change.color {
-        settings.color = color;
-        if color.is_some_and(|color| color >= COLORS) {
-            return refuse("there is no such colour.");
-        }
+    let color = change.color;
+    if color.flatten().is_some_and(|color| color >= COLORS) {
+        return refuse("there is no such colour.");
     }
-    if let Some(hidden) = change.hidden {
-        settings.hidden = hidden;
-    }
-    let check = app.handle.set(&key, settings).await?;
+    let hidden = change.hidden;
+    let check = app
+        .handle
+        .update(&key, move |settings| {
+            if let Some(name) = name {
+                settings.name = name;
+            }
+            if let Some(url) = url {
+                settings.url = url;
+            }
+            if let Some(color) = color {
+                settings.color = color;
+            }
+            if let Some(hidden) = hidden {
+                settings.hidden = hidden;
+            }
+        })
+        .await?;
     Ok(Json(json!({"check": check})).into_response())
 }
 

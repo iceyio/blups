@@ -104,7 +104,9 @@ class Live {
 
   // appends one reading per minute
   #remember({ at, projects }: Snapshot) {
-    const due = projects.filter(({ key }) => at - (this.history[key]?.at(-1)?.at ?? -Infinity) >= 60_000)
+    const due = projects.filter(
+      ({ key, presence }) => presence === 'running' && at - (this.history[key]?.at(-1)?.at ?? -Infinity) >= 60_000,
+    )
     if (!due.length) return
     const history = { ...this.history }
     for (const { key, mem, cpu, speed } of due) {

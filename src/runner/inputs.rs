@@ -97,13 +97,15 @@ fn show(shared: &Shared, containers: Vec<Container>) {
     shared.send(Input::Listed(containers));
 }
 
-pub(super) async fn run_readings(shared: Arc<Shared>) {
+pub(super) async fn run_readings(shared: Arc<Shared>, mut snapshots: watch::Receiver<Arc<Snapshot>>) {
     let mut watchers = shared.watchers.subscribe();
     let mut listed = shared.listed.subscribe();
     let mut read = HashSet::new();
     let mut cpu = None;
     let mut last = Instant::now();
+    let mut was_down = false;
     loop {
+        let docker_ok = snapshots.borrow_and_update().docker_ok;
         let running: Vec<(String, Option<Ms>)> = listed
             .borrow_and_update()
             .values()
@@ -111,7 +113,7 @@ pub(super) async fn run_readings(shared: Arc<Shared>) {
             .map(|c| (c.id.clone(), c.started))
             .collect();
         let every = if *watchers.borrow_and_update() > 0 { READ_EVERY_WATCHED } else { READ_EVERY_IDLE };
-        let due = read.is_empty() || last.elapsed() >= every;
+        let due = read.is_empty() || (docker_ok && was_down) || last.elapsed() >= every;
         if due {
             last = Instant::now();
             match read_host(&shared.config.proc, &shared.config.data, &mut cpu) {
@@ -120,20 +122,26 @@ pub(super) async fn run_readings(shared: Arc<Shared>) {
                 Err(_) => {}
             }
         }
-        // new containers don't wait for the next round
-        let ids: Vec<_> = running.iter().filter(|run| due || !read.contains(*run)).map(|(id, _)| id).collect();
-        stream::iter(ids)
-            .for_each_concurrent(READS_AT_ONCE, async |id| {
-                if let Ok(raw) = shared.docker.stats(id).await {
-                    shared.send(Input::Read { id: id.clone(), reading: reading(&raw) });
-                }
-            })
-            .await;
-        read = running.into_iter().collect();
+        if docker_ok {
+            // new containers don't wait for the next round
+            let ids: Vec<_> = running.iter().filter(|run| due || !read.contains(*run)).map(|(id, _)| id).collect();
+            stream::iter(ids)
+                .for_each_concurrent(READS_AT_ONCE, async |id| {
+                    if let Ok(raw) = shared.docker.stats(id).await {
+                        shared.send(Input::Read { id: id.clone(), reading: reading(&raw) });
+                    }
+                })
+                .await;
+            read = running.into_iter().collect();
+            was_down = false;
+        } else {
+            was_down = true;
+        }
         tokio::select! {
             _ = sleep_until(last + every) => {}
             _ = watchers.changed() => {}
             _ = listed.changed() => {}
+            _ = async { _ = snapshots.wait_for(|s| s.docker_ok).await; }, if !docker_ok => {}
         }
     }
 }

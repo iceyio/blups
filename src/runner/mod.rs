@@ -92,7 +92,7 @@ pub async fn start(config: Config, docker: Docker, store: Store) -> Handle {
     tokio::spawn(run_world(shared.clone(), world, inbox, publish));
     tokio::spawn(db::run(shared.clone(), db_queue));
     tokio::spawn(inputs::run_events(shared.clone()));
-    tokio::spawn(inputs::run_readings(shared.clone()));
+    tokio::spawn(inputs::run_readings(shared.clone(), snapshots.clone()));
     tokio::spawn(inputs::run_checks(shared.clone(), snapshots.clone()));
     Handle { snapshots, shared }
 }
@@ -136,7 +136,7 @@ async fn run_world(
         if matches!(input, Input::Tick) {
             seconds += 1;
             if seconds.is_multiple_of(300) {
-                for known in world.known() {
+                for known in world.known().into_iter().filter(|k| k.has_url) {
                     shared.queue(DbWork::RefreshUsual { project: known.key, generation: known.speed_generation });
                 }
             }
@@ -190,15 +190,20 @@ impl Handle {
 
     /// a new url gets checked right away
     pub async fn set(&self, project: &str, settings: Settings) -> Result<Option<Check>, StoreError> {
-        let (store, key, new) = (self.shared.store.clone(), project.to_string(), settings.clone());
-        let (old, colored) = tokio::task::spawn_blocking(move || {
-            let old = store.settings(&key)?;
-            store.set_settings(&key, &new)?;
-            Ok::<_, StoreError>((old, db::with_color(&store, &key, new)))
-        })
-        .await??;
+        self.update(project, move |s| *s = settings).await
+    }
+
+    /// atomically updates stored settings; a new url gets checked right away
+    pub async fn update(
+        &self,
+        project: &str,
+        edit: impl FnOnce(&mut Settings) + Send + 'static,
+    ) -> Result<Option<Check>, StoreError> {
+        let (store, key) = (self.shared.store.clone(), project.to_string());
+        let (old, new, palette) = tokio::task::spawn_blocking(move || store.update_settings(&key, edit)).await??;
+        let colored = Settings { color: new.color.or(Some(palette)), ..new.clone() };
         self.shared.send(Input::Settings { project: project.to_string(), settings: colored });
-        let Some(url) = settings.url.filter(|url| old.url.as_ref() != Some(url)) else { return Ok(None) };
+        let Some(url) = new.url.filter(|url| old.url.as_ref() != Some(url)) else { return Ok(None) };
         let result = check(&self.shared.client, &url, false).await;
         self.shared.send(Input::Checked { project: project.to_string(), url, result });
         Ok(Some(result))

@@ -289,3 +289,24 @@ test('a press on nothing closes the project', async () => {
   await press(document.querySelector('main')!)
   expect(panel('gitea')).toBeNull()
 })
+
+test('repeated focus while unreachable does not stack retry timers', async () => {
+  vi.useFakeTimers()
+  try {
+    const routes: Record<string, unknown> = { 'GET /api/session': { state: 'setup' } }
+    const asked = serve(routes)
+    render(App)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(asked.length).toBe(1)
+    delete routes['GET /api/session']
+    window.dispatchEvent(new Event('focus'))
+    await vi.advanceTimersByTimeAsync(0)
+    window.dispatchEvent(new Event('focus'))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(asked.length).toBe(3)
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(asked.length).toBe(4)
+  } finally {
+    vi.useRealTimers()
+  }
+})

@@ -8,10 +8,16 @@
   let edited = $state<{ name?: string; url?: string; color?: number }>({})
   let error = $state('')
   let status = $state('')
+  let busy = $state(false)
 
-  export const focusUrl = () => urlField.focus()
+  export const focusUrl = () => {
+    if (project.speed.guess) edited.url ??= project.speed.guess
+    urlField.focus()
+  }
 
   async function change(changes: Change): Promise<boolean> {
+    if (busy) return false
+    busy = true
     error = ''
     // the server checks the url first, can take a few seconds
     status = 'saving'
@@ -23,6 +29,8 @@
       status = ''
       error = (failed as Error).message
       return false
+    } finally {
+      busy = false
     }
   }
 
@@ -45,11 +53,12 @@
     <span class="font-medium">url</span>
     <input
       bind:this={urlField}
-      class="field"
+      class="field placeholder:text-soft"
       inputmode="url"
       autocapitalize="off"
       spellcheck="false"
-      value={edited.url ?? project.speed.url ?? project.speed.guess ?? ''}
+      placeholder={project.speed.guess ?? ''}
+      value={edited.url ?? project.speed.url ?? ''}
       oninput={(event) => (edited.url = event.currentTarget.value)}
     />
   </label>
@@ -70,8 +79,8 @@
     </div>
   </fieldset>
   <div class="flex flex-wrap items-center gap-2">
-    <button class="button button-main">save</button>
-    <button type="button" class="button" onclick={reset}>reset</button>
+    <button class="button button-main disabled:opacity-60" disabled={busy}>save</button>
+    <button type="button" class="button disabled:opacity-60" disabled={busy} onclick={reset}>reset</button>
   </div>
 </form>
 {#if error}<p role="alert" class="mt-4 font-semibold text-bad">{error}</p>{/if}

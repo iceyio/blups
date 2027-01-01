@@ -57,7 +57,7 @@ export class LogFeed {
     try {
       const empty: Logs = { lines: [], unreadable: [], more: false }
       const found = gone ? empty : await api.logs(this.#projectKey, around === undefined ? {} : { around })
-      const saved = around !== undefined || !found.lines.length ? await savedLines?.(found.lines) : undefined
+      const saved = await savedLines?.(found.lines)
       if (this.#closed) return false
       this.lines = this.#number(found.lines)
       if (saved?.length) this.lines = [...this.#withoutKnown(saved), ...this.lines].sort(byTime)

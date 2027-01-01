@@ -85,6 +85,7 @@ test('an alert goes to its line in the logs', async () => {
   expect([screen.queryByRole('dialog'), asked.some(({ route }) => route === 'GET /api/incidents/3')], 'docker had it all').toEqual([null, false])
   await userEvent.click(button('latest'))
   await screen.findByText('today')
+  expect(screen.queryByText('26 dec, 14:02, responses got slow')).toBeNull()
 })
 
 test('an alert that was opened is read, and no longer counted', async () => {
@@ -159,14 +160,58 @@ test('alerts that are not loaded yet, or failed to, are not called none', async 
   expect(await screen.findByText('no alerts so far.')).toBeTruthy()
 })
 
+test('booping a multi-container project merges saved crash lines when other containers have logs', async () => {
+  const crash = incident({ kind: 'crash', container: 'gitea-web-1', exitCode: 1 })
+  const fallen = project('gitea', 2e8, {
+    marker: START,
+    problems: [{ kind: 'fellOver', container: 'gitea-web-1' }],
+    containers: [container('gitea-db-1', { mem: 2e8 })],
+  })
+  open(fallen, {
+    'GET /api/projects/gitea/logs': {
+      lines: [{ ...line(START - 5, 'db before'), container: 'gitea-db-1' }, { ...line(START + 5, 'db after'), container: 'gitea-db-1' }],
+      unreadable: [],
+    },
+    'GET /api/projects/gitea/incidents': [crash],
+    'GET /api/incidents/7': { ...crash, lines: [line(START, 'last words')] },
+  })
+  await screen.findByText('last words')
+  expect([...screen.getByRole('log').children].map((row) => row.querySelector('[data-text]')?.textContent ?? row.textContent)).toEqual([
+    'db before', 'last words', '14:02, exited with code 1', 'db after',
+  ])
+})
+
+test('opening at latest does not fetch saved lines for an alert older than the loaded logs', async () => {
+  const crash = incident({ kind: 'crash', container: 'gitea-web-1', exitCode: 1 })
+  const fallen = project('gitea', 2e8, {
+    marker: START,
+    problems: [{ kind: 'fellOver', container: 'gitea-web-1' }],
+    containers: [container('gitea-db-1', { mem: 2e8 })],
+  })
+  const { asked } = open(fallen, {
+    'GET /api/projects/gitea/logs': {
+      lines: [{ ...line(START + 60_000, 'newer db line'), container: 'gitea-db-1' }],
+      unreadable: [],
+    },
+    'GET /api/projects/gitea/incidents': [crash],
+    'GET /api/incidents/7': { ...crash, lines: [line(START, 'last words')] },
+  })
+  await screen.findByText('newer db line')
+  expect(asked.some(({ route }) => route === 'GET /api/incidents/7')).toBe(false)
+})
+
 test('saving says so until the url is checked', async () => {
   const { promise, resolve } = later()
   open(project('gitea', 5e8), { 'PATCH /api/projects/gitea': promise })
   await pick('settings')
   await userEvent.click(button('save'))
   expect(screen.getByRole('status').textContent).toBe('saving')
+  expect((button('save') as HTMLButtonElement).disabled).toBe(true)
+  expect((button('reset') as HTMLButtonElement).disabled).toBe(true)
   resolve({ check: null })
   await screen.findByText('saved.')
+  expect((button('save') as HTMLButtonElement).disabled).toBe(false)
+  expect((button('reset') as HTMLButtonElement).disabled).toBe(false)
 })
 
 test('got it', async () => {
@@ -231,10 +276,13 @@ test('a new number does not undo what is being typed', async () => {
 
 test('without a url it asks for one, with the guess filled in', async () => {
   const speed = { state: 'noUrl', ms: null, usual: null, url: null, guessed: false, guess: 'https://git.example.com' } as const
-  open(project('gitea', 5e8, { speed }))
+  const { changes } = open(project('gitea', 5e8, { speed }), { 'PATCH /api/projects/gitea': { check: null } })
   await userEvent.click(button('add url'))
   const url = screen.getByLabelText('url') as HTMLInputElement
   expect([url.value, document.activeElement]).toEqual(['https://git.example.com', url])
+  await userEvent.keyboard('{Enter}')
+  await screen.findByText('saved.')
+  expect(changes().map(({ body }) => body)).toEqual([{ url: 'https://git.example.com' }])
 })
 
 test('a removed project shows only its alerts', async () => {

@@ -26,16 +26,26 @@
   const project = $derived(snapshot?.projects.find(({ key }) => key === selected) ?? null)
   const gone = $derived(elsewhere.find(({ key, gone }) => gone && key === selected) ?? null)
 
+  let retry: ReturnType<typeof setTimeout> | undefined
+  let closed = false
+
   async function check() {
+    clearTimeout(retry)
+    retry = undefined
     try {
       session = (await api.session()).state
       unreachable = false
     } catch {
       unreachable = true
-      setTimeout(check, 3000)
+      if (!closed) retry = setTimeout(check, 3000)
     }
   }
   check()
+
+  $effect(() => () => {
+    closed = true
+    clearTimeout(retry)
+  })
 
   function enter() {
     selected = null

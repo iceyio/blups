@@ -7,8 +7,8 @@ use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use argon2::{Algorithm, Argon2, Params, Version};
 use sha2::{Digest, Sha256};
 
-use crate::now;
-use crate::store::{Result, Store};
+use crate::store::{Result, SESSION_LIFE, Store};
+use crate::{Ms, now};
 
 const PASSWORD: &str = "password";
 const MIN_PASSWORD: usize = 10;
@@ -17,8 +17,8 @@ const TRIES_PER_MINUTE: usize = 10;
 pub struct Auth {
     store: Store,
     tries: Mutex<VecDeque<(Instant, IpAddr)>>,
-    /// sessions that couldn't be saved (disk full): token hash + the password hash it belongs to
-    unsaved: Mutex<Vec<([u8; 32], String)>>,
+    /// sessions that couldn't be saved (disk full): token hash, password hash, created time
+    unsaved: Mutex<Vec<([u8; 32], String, Ms)>>,
     /// 7 mb per hash, so one at a time
     hashing: tokio::sync::Mutex<()>,
 }
@@ -57,6 +57,7 @@ impl Auth {
             store.set_secret(PASSWORD, Some(&hash))
         })
         .await?;
+        self.unsaved.lock().unwrap().clear();
         Ok(())
     }
 
@@ -90,6 +91,7 @@ impl Auth {
         let _guard = self.hashing.lock().await;
         self.verify(current).await?;
         let hash = new_hash(password).await?;
+        let new_hash = hash.clone();
         let token = digest(token);
         // sessions first: if the second write fails, nobody stays logged in who shouldn't
         self.db(move |store| {
@@ -97,6 +99,11 @@ impl Auth {
             store.set_secret(PASSWORD, Some(&hash))
         })
         .await?;
+        let mut unsaved = self.unsaved.lock().unwrap();
+        unsaved.retain(|(known, _, _)| *known == token);
+        for (_, saved_hash, _) in unsaved.iter_mut() {
+            *saved_hash = new_hash.clone();
+        }
         Ok(())
     }
 
@@ -112,34 +119,50 @@ impl Auth {
         getrandom::fill(&mut random)?;
         let token = hex(&random);
         let hashed = digest(&token);
+        let at = now();
         let added = self
-            .db(move |store| match store.add_session(&hashed, now()) {
+            .db(move |store| match store.add_session(&hashed, at) {
                 Ok(()) => Ok(None),
                 Err(error) => Ok(Some(store.secret(PASSWORD)?.ok_or(error)?)),
             })
             .await?;
         if let Some(hash) = added {
-            self.unsaved.lock().unwrap().push((hashed, hash));
+            self.unsaved.lock().unwrap().push((hashed, hash, at));
         }
         Ok(token)
     }
 
     pub async fn knows(&self, token: &str) -> bool {
         let token = digest(token);
-        if self.db(move |store| store.has_session(&token, now())).await.unwrap_or(false) {
+        let at = now();
+        if self.db(move |store| store.has_session(&token, at)).await.unwrap_or(false) {
             return true;
         }
-        let hash = self.unsaved.lock().unwrap().iter().find(|(known, _)| *known == token).map(|(_, hash)| hash.clone());
+        let hash = {
+            let mut unsaved = self.unsaved.lock().unwrap();
+            unsaved.retain(|(_, _, created)| at - *created < SESSION_LIFE);
+            unsaved.iter().find(|(known, _, _)| *known == token).map(|(_, hash, _)| hash.clone())
+        };
         let Some(hash) = hash else { return false };
         // a password change ends these too, even from another process
-        self.db(|store| store.secret(PASSWORD)).await.is_ok_and(|now| now.as_ref() == Some(&hash))
+        match self.db(|store| store.secret(PASSWORD)).await {
+            Ok(stored) => {
+                if stored.as_ref() == Some(&hash) {
+                    true
+                } else {
+                    self.unsaved.lock().unwrap().retain(|(_, saved_hash, _)| stored.as_ref() == Some(saved_hash));
+                    false
+                }
+            }
+            Err(_) => false,
+        }
     }
 
     pub async fn log_out(&self, token: &str) -> Result<()> {
         let token = digest(token);
         let removed = {
             let mut unsaved = self.unsaved.lock().unwrap();
-            unsaved.iter().position(|(known, _)| *known == token).map(|place| unsaved.swap_remove(place))
+            unsaved.iter().position(|(known, _, _)| *known == token).map(|place| unsaved.swap_remove(place))
         };
         if removed.is_some() {
             return Ok(());
@@ -249,5 +272,34 @@ mod tests {
         assert!(auth.knows(&token).await);
         assert!(!auth.store.has_session(token.as_bytes(), now()).unwrap());
         assert!(!auth.knows(&auth.new_session().await.unwrap()[1..]).await);
+    }
+
+    #[tokio::test]
+    async fn unsaved_sessions_expire() {
+        let (_dir, auth) = auth();
+        auth.set_up("correct horse", HOME).await.unwrap();
+        let hash = auth.store.secret(PASSWORD).unwrap().unwrap();
+        let expired = [1u8; 32];
+        let token = hex(&expired);
+        auth.unsaved.lock().unwrap().push((digest(&token), hash, now() - SESSION_LIFE));
+        assert!(!auth.knows(&token).await);
+        assert!(auth.unsaved.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn change_password_updates_calling_unsaved_session_and_drops_others() {
+        let (dir, auth) = auth();
+        auth.set_up("correct horse", HOME).await.unwrap();
+        let db = rusqlite::Connection::open(dir.path().join("blups.db")).unwrap();
+        db.execute_batch("DROP TABLE sessions").unwrap();
+        let caller = auth.log_in("correct horse", HOME).await.unwrap();
+        let other = auth.log_in("correct horse", HOME).await.unwrap();
+        db.execute_batch("CREATE TABLE sessions (hash BLOB PRIMARY KEY, created INTEGER NOT NULL) WITHOUT ROWID")
+            .unwrap();
+
+        auth.change_password("correct horse", "battery staple", &caller, HOME).await.unwrap();
+        assert!(auth.knows(&caller).await);
+        assert!(!auth.knows(&other).await);
+        assert_eq!(auth.unsaved.lock().unwrap().len(), 1);
     }
 }

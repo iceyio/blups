@@ -782,3 +782,39 @@ fn stale_usual_is_ignored_after_url_change() {
     let speed = sim.project("gitea").speed;
     assert_eq!((speed.state, speed.usual), (SpeedState::Fine, Some(40)));
 }
+
+#[test]
+fn going_down_while_slow_closes_the_slow_alert() {
+    let mut sim = Sim::with(&[gitea()]);
+    sim.mem("a", 100);
+    sim.learn("gitea", 90);
+    for _ in 0..3 {
+        sim.wait(30 * SECOND);
+        sim.check("gitea", Some(800), 200, false);
+    }
+    assert_eq!(sim.project("gitea").problems, [Problem::Slow]);
+    let slow_id = sim.saves()[0].id;
+
+    sim.wait(30 * SECOND);
+    let first_fail = sim.now;
+    sim.check("gitea", None, 0, false);
+    sim.wait(30 * SECOND);
+    sim.check("gitea", None, 0, false);
+
+    assert_eq!(sim.project("gitea").problems, [Problem::NotAnswering]);
+    assert!(sim.ends().contains(&(slow_id, first_fail)));
+
+    // let the minute containing the slowdown end before checking downtime minutes
+    sim.wait(MINUTE);
+    sim.effects.clear();
+    sim.wait(MINUTE);
+    let written: Vec<_> = sim
+        .effects
+        .iter()
+        .filter_map(|e| if let Effect::WriteMinute { minute, .. } = e { Some(*minute) } else { None })
+        .collect();
+    assert!(!written.is_empty() && written.iter().all(|m| !m.slow), "{written:?}");
+
+    sim.check("gitea", Some(90), 200, false);
+    assert_eq!((sim.project("gitea").speed.state, sim.project("gitea").problems), (SpeedState::Fine, vec![]));
+}

@@ -332,3 +332,40 @@ async fn no_check_burst_after_docker_outage() {
     tokio::time::sleep(Duration::from_secs(10)).await;
     assert!(hits.load(Ordering::Relaxed) <= 1, "got {} checks in 10s", hits.load(Ordering::Relaxed));
 }
+
+#[tokio::test]
+async fn quiet_old_container_stops_widening_and_handles_extreme_before() {
+    let t = now();
+    let created = t - 180 * 24 * 60 * MINUTE;
+    let log = (1..=5).map(|n| (created + n * MINUTE, false, format!("old {n}"))).collect();
+    let old = FakeContainer { created, log, ..FakeContainer::new("gitea", "web") };
+    let setup = setup(vec![old]).await;
+    setup.until("gitea", |s| s.projects.len() == 1).await;
+
+    let before = setup.fake.requests("until=").len();
+    let found = setup.handle.logs("gitea", None, Some(t), 200).await.unwrap().lines;
+    let calls = setup.fake.requests("until=").len() - before;
+    assert_eq!(found.len(), 5);
+    assert!(calls <= 4, "expected at most 4 /logs requests, got {calls}");
+
+    assert!(setup.handle.logs("gitea", None, Some(i64::MIN), 200).await.is_ok());
+    assert!(setup.handle.logs("gitea", None, Some(i64::MAX), 200).await.is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_stats_requests_while_docker_is_down() {
+    let setup = setup(vec![FakeContainer::new("gitea", "web")]).await;
+    let _watching = setup.handle.watching();
+    setup.until("gitea", |s| s.projects.len() == 1 && s.projects[0].mem > 0).await;
+
+    setup.fake.cut(true);
+    setup.until("outage", |s| !s.docker_ok).await;
+    let during_start = setup.fake.requests("/stats").len();
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(setup.fake.requests("/stats").len(), during_start);
+
+    setup.fake.cut(false);
+    setup.until("return", |s| s.docker_ok).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(setup.fake.requests("/stats").len() > during_start);
+}

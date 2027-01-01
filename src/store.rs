@@ -72,6 +72,9 @@ impl Store {
         if version < 2 {
             db.execute_batch(ADD_READ)?;
         }
+        if version < 3 {
+            db.execute_batch(ADD_MINUTES_MS_INDEX)?;
+        }
         Ok(Self(Arc::new(Mutex::new(db))))
     }
 
@@ -87,11 +90,6 @@ impl Store {
 
     fn db(&self) -> MutexGuard<'_, Connection> {
         self.0.lock().unwrap()
-    }
-
-    pub fn add_minute(&self, project: &str, m: &Minute) -> Result<()> {
-        self.db().prepare_cached(INSERT_MINUTE)?.execute(params![project, m.at, m.mem as i64, m.cpu, m.ms, m.slow])?;
-        Ok(())
     }
 
     pub fn add_minutes(&self, minutes: &[(String, Minute)]) -> Result<()> {
@@ -127,7 +125,7 @@ impl Store {
     pub fn usual(&self, project: &str) -> Result<Usual> {
         let db = self.db();
         let minutes: u32 = db
-            .prepare_cached("SELECT count(ms) FROM minutes WHERE project = ?")?
+            .prepare_cached("SELECT count(*) FROM minutes WHERE project = ? AND ms IS NOT NULL")?
             .query_row([project], |row| row.get(0))?;
         let ms = db
             .prepare_cached("SELECT ms FROM minutes WHERE project = ? AND ms IS NOT NULL ORDER BY ms LIMIT 1 OFFSET ?")?
@@ -154,12 +152,30 @@ impl Store {
     }
 
     pub fn set_settings(&self, project: &str, s: &Settings) -> Result<()> {
-        self.palette(project)?;
-        self.db().execute(
-            "UPDATE projects SET name = ?, url = ?, color = ?, hidden = ? WHERE key = ?",
-            params![s.name, s.url, s.color, s.hidden, project],
-        )?;
+        self.update_settings(project, |old| *old = s.clone())?;
         Ok(())
+    }
+
+    /// read-modify-write inside one transaction; returns `(old, new, palette)`
+    pub fn update_settings(&self, project: &str, edit: impl FnOnce(&mut Settings)) -> Result<(Settings, Settings, u8)> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let palette = palette_in(&tx, project)?;
+        let old = tx
+            .prepare_cached("SELECT name, url, color, hidden FROM projects WHERE key = ?")?
+            .query_row([project], |row| {
+                Ok(Settings { name: row.get(0)?, url: row.get(1)?, color: row.get(2)?, hidden: row.get(3)? })
+            })
+            .optional()?
+            .unwrap_or_default();
+        let mut new = old.clone();
+        edit(&mut new);
+        tx.execute(
+            "UPDATE projects SET name = ?, url = ?, color = ?, hidden = ? WHERE key = ?",
+            params![new.name, new.url, new.color, new.hidden, project],
+        )?;
+        tx.commit()?;
+        Ok((old, new, palette))
     }
 
     pub fn hidden(&self) -> Result<Vec<String>> {
@@ -168,26 +184,7 @@ impl Store {
 
     /// new projects get the least used color
     pub fn palette(&self, project: &str) -> Result<u8> {
-        let db = self.db();
-        let find = || {
-            db.prepare_cached("SELECT palette FROM projects WHERE key = ?")?
-                .query_row([project], |row| row.get(0))
-                .optional()
-        };
-        if let Some(color) = find()? {
-            return Ok(color);
-        }
-        let mut used = [0u32; COLORS as usize];
-        let mut query = db.prepare_cached("SELECT palette, count(*) FROM projects GROUP BY palette")?;
-        for row in query.query_map([], |row| Ok((row.get::<_, u8>(0)?, row.get(1)?)))? {
-            let (color, count) = row?;
-            if let Some(slot) = used.get_mut(color as usize) {
-                *slot = count;
-            }
-        }
-        let color = (0..COLORS).min_by_key(|color| used[*color as usize]).unwrap_or(0);
-        db.execute("INSERT INTO projects (key, palette) VALUES (?, ?)", params![project, color])?;
-        Ok(color)
+        palette_in(&self.db(), project)
     }
 
     pub fn save_incident(&self, i: &Incident) -> Result<()> {
@@ -329,7 +326,7 @@ CREATE TABLE projects (
 ) WITHOUT ROWID;
 CREATE TABLE incidents (
     id INTEGER PRIMARY KEY, project TEXT NOT NULL, kind INTEGER NOT NULL, start INTEGER NOT NULL, end INTEGER,
-    count INTEGER NOT NULL, container TEXT, exit_code INTEGER, oom INTEGER NOT NULL, before BLOB, lines BLOB
+    count INTEGER NOT NULL, container TEXT, exit_code INTEGER, oom INTEGER NOT NULL, lines BLOB
 );
 CREATE INDEX incidents_by_project ON incidents (project, start);
 CREATE TABLE secrets (name TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
@@ -343,6 +340,34 @@ BEGIN;
 ALTER TABLE incidents ADD COLUMN read INTEGER NOT NULL DEFAULT 0;
 PRAGMA user_version = 2;
 COMMIT;";
+
+const ADD_MINUTES_MS_INDEX: &str = "
+BEGIN;
+CREATE INDEX IF NOT EXISTS minutes_ms ON minutes (project, ms) WHERE ms IS NOT NULL;
+PRAGMA user_version = 3;
+COMMIT;";
+
+fn palette_in(db: &Connection, project: &str) -> Result<u8> {
+    let find = || {
+        db.prepare_cached("SELECT palette FROM projects WHERE key = ?")?
+            .query_row([project], |row| row.get(0))
+            .optional()
+    };
+    if let Some(color) = find()? {
+        return Ok(color);
+    }
+    let mut used = [0u32; COLORS as usize];
+    let mut query = db.prepare_cached("SELECT palette, count(*) FROM projects GROUP BY palette")?;
+    for row in query.query_map([], |row| Ok((row.get::<_, u8>(0)?, row.get(1)?)))? {
+        let (color, count) = row?;
+        if let Some(slot) = used.get_mut(color as usize) {
+            *slot = count;
+        }
+    }
+    let color = (0..COLORS).min_by_key(|color| used[*color as usize]).unwrap_or(0);
+    db.execute("INSERT INTO projects (key, palette) VALUES (?, ?)", params![project, color])?;
+    Ok(color)
+}
 
 fn no_room(error: &StoreError) -> bool {
     use ErrorCode::{CannotOpen, DiskFull, ReadOnly, SystemIoFailure};
@@ -399,6 +424,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("data")).unwrap();
         (dir, store)
+    }
+
+    fn add_minute(store: &Store, project: &str, m: Minute) -> Result<()> {
+        store.add_minutes(&[(project.to_string(), m)])
     }
 
     fn minute(at: Ms, ms: Option<u32>) -> Minute {
@@ -481,7 +510,7 @@ mod tests {
     fn incidents_left_open_are_closed_on_the_next_start() {
         let (dir, store) = open();
         store.save_incident(&incident(NOW, NOW)).unwrap();
-        store.add_minute(&incident(1, 1).project, &minute(NOW + 60_000, None)).unwrap();
+        add_minute(&store, &incident(1, 1).project, minute(NOW + 60_000, None)).unwrap();
         drop(store);
         let store = Store::open(&dir.path().join("data")).unwrap();
         // no cleanup in open, `blups set-password` runs next to a live blups
@@ -495,7 +524,7 @@ mod tests {
         let (_dir, store) = open();
         const DAY: Ms = 24 * 60 * 60_000;
         for days in [6, 8] {
-            store.add_minute("gitea", &minute(NOW - days * DAY, None)).unwrap();
+            add_minute(&store, "gitea", minute(NOW - days * DAY, None)).unwrap();
         }
         store.save_incident(&incident(1, NOW - 15 * DAY)).unwrap();
         store.save_incident(&incident(2, NOW - 13 * DAY)).unwrap();
@@ -522,17 +551,17 @@ mod tests {
         let (_dir, store) = open();
         assert_eq!(store.usual("gitea").unwrap(), Usual { ms: None, checks: 0 });
         for (n, ms) in [Some(100), None, Some(900), Some(80)].into_iter().enumerate() {
-            store.add_minute("gitea", &minute(NOW + n as Ms, ms)).unwrap();
+            add_minute(&store, "gitea", minute(NOW + n as Ms, ms)).unwrap();
         }
-        store.add_minute("other", &minute(NOW, Some(5))).unwrap();
+        add_minute(&store, "other", minute(NOW, Some(5))).unwrap();
         assert_eq!(store.usual("gitea").unwrap(), Usual { ms: Some(100), checks: 6 }, "two checks a minute");
     }
 
     #[test]
     fn forget_speed() {
         let (_dir, store) = open();
-        store.add_minute("gitea", &minute(NOW, Some(900))).unwrap();
-        store.add_minute("discourse", &minute(NOW, Some(900))).unwrap();
+        add_minute(&store, "gitea", minute(NOW, Some(900))).unwrap();
+        add_minute(&store, "discourse", minute(NOW, Some(900))).unwrap();
         store.forget_speed("gitea").unwrap();
         assert_eq!(store.minutes("gitea", 0).unwrap(), [minute(NOW, None)]);
         assert_eq!(store.minutes("discourse", 0).unwrap(), [minute(NOW, Some(900))]);
@@ -604,7 +633,7 @@ mod tests {
             let pages: i64 = db.query_row("PRAGMA page_count", [], |row| row.get(0)).unwrap();
             db.query_row(&format!("PRAGMA max_page_count = {pages}"), [], |_| Ok(())).unwrap();
         }
-        let failed = (0..10_000).find_map(|n| store.add_minute("gitea", &minute(NOW + n, None)).err());
+        let failed = (0..10_000).find_map(|n| add_minute(&store, "gitea", minute(NOW + n, None)).err());
         assert!(failed.is_some());
         assert_eq!(store.incidents(&incident(1, 1).project).unwrap().len(), 1);
     }
@@ -633,7 +662,7 @@ mod tests {
 
         let opened = Store::open(&data);
         let read = opened.as_ref().ok().and_then(|s| s.incident(NOW).ok().flatten());
-        let write_err = opened.as_ref().ok().and_then(|s| s.add_minute("gitea", &minute(NOW, None)).err());
+        let write_err = opened.as_ref().ok().and_then(|s| add_minute(s, "gitea", minute(NOW, None)).err());
 
         std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -676,5 +705,60 @@ mod tests {
         let ro = Store::open_to_read(&dir.path().join("data").join("blups.db")).unwrap();
         let readonly: i64 = ro.db().pragma_query_value(None, "temp_store", |row| row.get(0)).unwrap();
         assert_eq!(readonly, 2);
+    }
+
+    #[test]
+    fn usual_uses_partial_index() {
+        let (_dir, store) = open();
+        let db = store.db();
+        let plan = |sql: &str| {
+            let mut query = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let details: Vec<String> =
+                query.query_map([], |row| row.get(3)).unwrap().map(std::result::Result::unwrap).collect();
+            details.join(" | ")
+        };
+        let count_plan = plan("SELECT count(*) FROM minutes WHERE project = 'gitea' AND ms IS NOT NULL");
+        let median_plan =
+            plan("SELECT ms FROM minutes WHERE project = 'gitea' AND ms IS NOT NULL ORDER BY ms LIMIT 1 OFFSET 5");
+        assert!(count_plan.contains("minutes_ms"), "{count_plan}");
+        assert!(median_plan.contains("minutes_ms"), "{median_plan}");
+        assert!(!median_plan.contains("USE TEMP B-TREE"), "{median_plan}");
+    }
+
+    #[test]
+    fn v2_database_upgrades_to_v3() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Connection::open(dir.path().join("blups.db")).unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        db.execute_batch(ADD_READ).unwrap();
+        drop(db);
+        let store = Store::open(dir.path()).unwrap();
+        let db = store.db();
+        let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
+        let exists: bool = db
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'minutes_ms')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!((version, exists), (3, true));
+    }
+
+    #[test]
+    fn update_settings_merges_atomically() {
+        let (_dir, store) = open();
+        let first =
+            Settings { name: Some("Gitea".into()), url: Some("http://gitea".into()), color: Some(2), hidden: None };
+        store.set_settings("gitea", &first).unwrap();
+        let (old, new, palette) = store
+            .update_settings("gitea", |s| {
+                s.hidden = Some(true);
+            })
+            .unwrap();
+        assert_eq!(old, first);
+        assert_eq!(new, Settings { hidden: Some(true), ..first });
+        assert_eq!(palette, 0);
+        assert_eq!(store.settings("gitea").unwrap(), new);
     }
 }

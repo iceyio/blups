@@ -111,15 +111,16 @@ impl Scene {
     /// a day of normal history
     pub fn write_history(&self, store: &Store) -> blups::store::Result<()> {
         let this_minute = now() - now() % MINUTE;
+        let mut minutes = Vec::with_capacity(self.projects.len() * 24 * 60);
         for p in &self.projects {
             for n in (1..24 * 60).rev() {
                 let wave = 1.0 + (n as f64 * 0.17).sin() * 0.04;
                 let mem = (p.usual_mem as f64 * wave) as u64;
                 let ms = Some((p.usual_ms as f64 * wave) as u32);
-                store.add_minute(&p.key, &Minute { at: this_minute - n * MINUTE, mem, cpu: 2.0, ms, slow: false })?;
+                minutes.push((p.key.clone(), Minute { at: this_minute - n * MINUTE, mem, cpu: 2.0, ms, slow: false }));
             }
         }
-        Ok(())
+        store.add_minutes(&minutes)
     }
 }
 
