@@ -25,9 +25,13 @@ pub(super) enum DbWork {
 
 pub(super) async fn run(shared: Arc<Shared>, mut queue: UnboundedReceiver<DbWork>) {
     let mut failing = false;
-    while let Some(work) = queue.recv().await {
+    while let Some(first) = queue.recv().await {
+        let mut batch = vec![first];
+        while let Ok(more) = queue.try_recv() {
+            batch.push(more);
+        }
         let worker = shared.clone();
-        let done = tokio::task::spawn_blocking(move || handle(&worker, work)).await;
+        let done = tokio::task::spawn_blocking(move || handle_batch(&worker, batch)).await;
         let failed = !matches!(done, Ok(Ok(())));
         if failed && !failing {
             // usually a full disk, keep running without history
@@ -37,6 +41,34 @@ pub(super) async fn run(shared: Arc<Shared>, mut queue: UnboundedReceiver<DbWork
             );
         }
         failing = failed;
+    }
+}
+
+fn handle_batch(shared: &Shared, batch: Vec<DbWork>) -> Result<(), StoreError> {
+    let mut minutes: Vec<(String, Minute)> = Vec::new();
+    let mut first_err: Option<StoreError> = None;
+    let mut record = |res: Result<(), StoreError>| {
+        if let Err(err) = res {
+            first_err.get_or_insert(err);
+        }
+    };
+    for work in batch {
+        match work {
+            DbWork::AddMinute { project, minute } => minutes.push((project, minute)),
+            other => {
+                if !minutes.is_empty() {
+                    record(shared.store.add_minutes(&std::mem::take(&mut minutes)));
+                }
+                record(handle(shared, other));
+            }
+        }
+    }
+    if !minutes.is_empty() {
+        record(shared.store.add_minutes(&minutes));
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
     }
 }
 

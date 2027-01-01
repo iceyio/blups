@@ -12,6 +12,8 @@ use crate::Ms;
 use crate::docker::LogLine;
 use crate::model::{Incident, Kind, Minute, Settings, Usual};
 
+const INSERT_MINUTE: &str =
+    "INSERT OR REPLACE INTO minutes (project, at, mem, cpu, ms, slow) VALUES (?, ?, ?, ?, ?, ?)";
 const DAY: Ms = 24 * 60 * 60_000;
 const KEEP_MINUTES: Ms = 7 * DAY;
 const KEEP_INCIDENTS: Ms = 14 * DAY;
@@ -45,6 +47,7 @@ impl Store {
         let path = path.replace('%', "%25").replace('?', "%3f").replace('#', "%23");
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
         let db = Connection::open_with_flags(format!("file:{path}?immutable=1"), flags)?;
+        db.pragma_update(None, "temp_store", "MEMORY")?;
         db.query_row("SELECT count(*) FROM projects", [], |_| Ok(()))?;
         Ok(Self(Arc::new(Mutex::new(db))))
     }
@@ -61,6 +64,7 @@ impl Store {
         db.pragma_update(None, "synchronous", "NORMAL")?;
         db.pragma_update(None, "foreign_keys", true)?;
         db.pragma_update(None, "cache_size", -512)?;
+        db.pragma_update(None, "temp_store", "MEMORY")?;
         let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if version == 0 {
             db.execute_batch(SCHEMA)?;
@@ -86,11 +90,20 @@ impl Store {
     }
 
     pub fn add_minute(&self, project: &str, m: &Minute) -> Result<()> {
-        self.db()
-            .prepare_cached(
-                "INSERT OR REPLACE INTO minutes (project, at, mem, cpu, ms, slow) VALUES (?, ?, ?, ?, ?, ?)",
-            )?
-            .execute(params![project, m.at, m.mem as i64, m.cpu, m.ms, m.slow])?;
+        self.db().prepare_cached(INSERT_MINUTE)?.execute(params![project, m.at, m.mem as i64, m.cpu, m.ms, m.slow])?;
+        Ok(())
+    }
+
+    pub fn add_minutes(&self, minutes: &[(String, Minute)]) -> Result<()> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        {
+            let mut insert = tx.prepare_cached(INSERT_MINUTE)?;
+            for (project, m) in minutes {
+                insert.execute(params![project, m.at, m.mem as i64, m.cpu, m.ms, m.slow])?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -285,20 +298,22 @@ impl Store {
     }
 
     pub fn tidy(&self, now: Ms) -> Result<()> {
-        let db = self.db();
-        db.execute("DELETE FROM minutes WHERE at < ?", [now - KEEP_MINUTES])?;
-        db.execute(
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        tx.execute("DELETE FROM minutes WHERE at < ?", [now - KEEP_MINUTES])?;
+        tx.execute(
             "DELETE FROM incidents WHERE start < ?
                 OR id IN (SELECT id FROM (SELECT id, row_number() OVER
                     (PARTITION BY project ORDER BY start DESC, id DESC) AS place FROM incidents) WHERE place > ?)",
             params![now - KEEP_INCIDENTS, MAX_INCIDENTS],
         )?;
-        db.execute("DELETE FROM sessions WHERE created <= ?", [now - SESSION_LIFE])?;
-        db.execute(
+        tx.execute("DELETE FROM sessions WHERE created <= ?", [now - SESSION_LIFE])?;
+        tx.execute(
             "DELETE FROM projects WHERE coalesce(name, url, color, hidden) IS NULL
                 AND key NOT IN (SELECT project FROM minutes) AND key NOT IN (SELECT project FROM incidents)",
             [],
         )?;
+        tx.commit()?;
         Ok(())
     }
 }
@@ -637,5 +652,29 @@ mod tests {
                 text.lines().find(|line| line.starts_with("Uid:"))?.split_whitespace().nth(1).map(|u| u == "0")
             })
             .unwrap_or(false)
+    }
+
+    #[test]
+    fn add_minutes_batches_in_one_transaction() {
+        let (_dir, store) = open();
+        let batch = vec![
+            ("gitea".to_string(), minute(NOW, Some(40))),
+            ("gitea".to_string(), minute(NOW + 60_000, Some(50))),
+            ("discourse".to_string(), minute(NOW, Some(90))),
+        ];
+        store.add_minutes(&batch).unwrap();
+        assert_eq!(store.minutes("gitea", 0).unwrap(), [batch[0].1, batch[1].1]);
+        assert_eq!(store.minutes("discourse", 0).unwrap(), [batch[2].1]);
+    }
+
+    #[test]
+    fn temp_store_is_memory() {
+        let (dir, store) = open();
+        let writable: i64 = store.db().pragma_query_value(None, "temp_store", |row| row.get(0)).unwrap();
+        assert_eq!(writable, 2);
+        drop(store);
+        let ro = Store::open_to_read(&dir.path().join("data").join("blups.db")).unwrap();
+        let readonly: i64 = ro.db().pragma_query_value(None, "temp_store", |row| row.get(0)).unwrap();
+        assert_eq!(readonly, 2);
     }
 }
