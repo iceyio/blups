@@ -19,7 +19,7 @@ pub(super) enum DbWork {
     SaveLines(i64, Vec<LogLine>),
     AddMinute { project: String, minute: Minute },
     ForgetSpeed(String),
-    RefreshUsual(String),
+    RefreshUsual { project: String, generation: u64 },
     Tidy,
 }
 
@@ -49,7 +49,7 @@ fn handle(shared: &Shared, work: DbWork) -> Result<(), StoreError> {
             shared.send(Input::Settings { settings: with_color(store, &project, settings), project: project.clone() });
             let minutes = store.minutes(&project, now() - DAY)?;
             shared.send(Input::Past { project: project.clone(), minutes });
-            shared.send(Input::Usual { usual: store.usual(&project)?, project });
+            shared.send(Input::Usual { usual: store.usual(&project)?, project, generation: 0 });
             Ok(())
         }
         DbWork::SaveIncident(incident) => store.save_incident(&incident),
@@ -57,8 +57,8 @@ fn handle(shared: &Shared, work: DbWork) -> Result<(), StoreError> {
         DbWork::AddMinute { project, minute } => store.add_minute(&project, &minute),
         DbWork::ForgetSpeed(project) => store.forget_speed(&project),
         DbWork::SaveLines(id, lines) => store.set_lines(id, &lines),
-        DbWork::RefreshUsual(project) => {
-            shared.send(Input::Usual { usual: store.usual(&project)?, project });
+        DbWork::RefreshUsual { project, generation } => {
+            shared.send(Input::Usual { usual: store.usual(&project)?, project, generation });
             Ok(())
         }
         DbWork::Tidy => store.tidy(now()),

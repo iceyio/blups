@@ -10,7 +10,7 @@ use axum::extract::{Path, State};
 use axum::routing::get;
 use blups::store::Store;
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let usage = "usage: fake-docker <folder> fine|slow|full|down|empty|forty|odd-names|no-memory";

@@ -54,7 +54,7 @@ export function arrange({ host, projects, systemMem, memKnown }: Snapshot, width
   const used = projects.reduce((sum, project) => sum + project.mem, 0) * pxPerByte
   const running = projects.filter((project) => project.presence === 'running')
   const slots = running.map(({ key, mem, problems }) => ({ key, mem, trouble: problems.length > 0 }))
-  const { little } = memKnown ? pack(slots, pxPerByte, used) : { little: [] as string[] }
+  const little = memKnown ? pack(slots, pxPerByte, used) : []
   const unknownArea = width * height * Math.min(UNKNOWN_SIZE, 0.6 / Math.max(1, running.length))
   const share = (width * height * MOST_OUTLINES) / Math.max(1, projects.length - running.length)
   const outlineArea = Math.max(MIN_AREA, Math.min(OUTLINE_AREA, share))

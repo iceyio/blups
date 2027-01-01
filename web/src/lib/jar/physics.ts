@@ -270,6 +270,7 @@ export class JarSim {
       for (const [body, cx, cy, r] of spots) this.#place(body, cx, cy, r)
       return
     }
+    for (const body of this.#bodies) this.#drop(body)
   }
 
   // starts small at the emptiest spot on top

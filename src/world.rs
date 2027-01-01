@@ -21,7 +21,6 @@ const KEEP_TAIL: Ms = 10 * SECOND;
 /// logs saved before and after a slowdown or ram jump
 const LOGS_AROUND: Ms = 2 * MINUTE;
 const HISTORY: Ms = 24 * 60 * MINUTE;
-const BEFORE: Ms = 10 * MINUTE;
 const CHECKS_TO_LEARN: u32 = 30;
 
 #[derive(Clone, Debug)]
@@ -46,6 +45,7 @@ pub enum Input {
     },
     Usual {
         project: String,
+        generation: u64,
         usual: Usual,
     },
     Past {
@@ -142,10 +142,8 @@ pub struct ContainerNow {
     pub name: String,
     pub mem: u64,
     pub cpu: f32,
-    pub limit: Option<u64>,
     pub state: RunState,
     pub exit_code: Option<i64>,
-    pub log_driver: String,
     pub started: Option<Ms>,
 }
 
@@ -153,6 +151,7 @@ pub struct KnownProject {
     pub key: String,
     pub name: String,
     pub hidden: bool,
+    pub speed_generation: u64,
 }
 
 #[derive(Default)]
@@ -205,7 +204,6 @@ struct Project {
     open: Vec<Open>,
     speed: Speed,
     history: VecDeque<(Ms, u64)>,
-    recent: VecDeque<Minute>,
     sum: Sum,
 }
 
@@ -228,6 +226,7 @@ struct Speed {
     usual: Usual,
     /// the url `usual` belongs to
     usual_url: Option<String>,
+    generation: u64,
 }
 
 #[derive(Default)]
@@ -298,8 +297,11 @@ impl World {
                     self.frozen = Some(Snapshot { docker_ok: false, headline: "can't reach docker.".into(), ..last });
                 }
                 for (id, live) in &mut self.containers {
-                    live.let_go(id, now, &mut self.unfollow);
+                    if live.followed.take().is_some() {
+                        out.push(Effect::Unfollow(id.clone()));
+                    }
                 }
+                out.extend(self.unfollow.drain(..).map(|(_, id)| Effect::Unfollow(id)));
                 self.minute = None;
             }
             Input::DockerUp(true) => {
@@ -317,8 +319,10 @@ impl World {
                     found.settle_url(&project, now, &mut out);
                 }
             }
-            Input::Usual { project, usual } => {
-                if let Some(speed) = self.projects.get_mut(&project).map(|p| &mut p.speed) {
+            Input::Usual { project, generation, usual } => {
+                if let Some(speed) = self.projects.get_mut(&project).map(|p| &mut p.speed)
+                    && speed.generation == generation
+                {
                     let checks = usual.checks.max(speed.usual.checks);
                     speed.usual = Usual { checks, ..usual };
                     speed.proven |= checks > 0;
@@ -326,9 +330,7 @@ impl World {
             }
             Input::Past { project, minutes } => {
                 if let Some(found) = self.projects.get_mut(&project) {
-                    let newer = std::mem::take(&mut found.recent);
                     found.history = minutes.iter().map(|m| (m.at, m.mem)).chain(found.history.drain(..)).collect();
-                    found.recent = minutes.into_iter().rev().take(15).rev().chain(newer).collect();
                 }
             }
             Input::Dismiss(project) => {
@@ -648,6 +650,7 @@ impl World {
             key: key.clone(),
             name: project.name(key),
             hidden: project.hidden(),
+            speed_generation: project.speed.generation,
         };
         self.projects.iter().map(known).collect()
     }
@@ -713,10 +716,8 @@ impl World {
                     name: live.info.name.clone(),
                     mem: live.mem(),
                     cpu: live.cpu,
-                    limit: live.info.mem_limit,
                     state: live.info.state,
                     exit_code: live.info.exit_code,
-                    log_driver: live.info.log_driver.clone(),
                     started: live.info.started,
                 })
                 .collect(),
@@ -765,7 +766,8 @@ impl Project {
             && self.speed.usual_url.as_ref() != Some(new)
         {
             if self.speed.usual_url.is_some() {
-                self.speed = Speed::default();
+                let generation = self.speed.generation + 1;
+                self.speed = Speed { generation, ..Speed::default() };
                 out.push(Effect::ForgetSpeed(key.to_string()));
             }
             self.speed.usual_url = Some(new.clone());
@@ -798,7 +800,6 @@ impl Project {
             exit_code: None,
             oom: false,
             read: false,
-            before: self.recent.iter().filter(|m| m.at < start && m.at >= start - BEFORE).copied().collect(),
             lines: vec![],
         };
         self.open.push(Open { incident, service: String::new(), last: start, was_mem: None });
@@ -818,10 +819,6 @@ impl Project {
         }
         let ms = (!sum.ms.is_empty()).then(|| median(sum.ms.into_iter()));
         let minute = Minute { at, mem: sum.mem / sum.count, cpu: sum.cpu / sum.count as f32, ms, slow: sum.slow };
-        self.recent.push_back(minute);
-        if self.recent.len() > 15 {
-            self.recent.pop_front();
-        }
         self.history.push_back((at, minute.mem));
         while self.history.front().is_some_and(|(old, _)| at - old > HISTORY) {
             self.history.pop_front();

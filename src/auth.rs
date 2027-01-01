@@ -45,34 +45,38 @@ impl Auth {
         Self { store, tries: Mutex::default(), unsaved: Mutex::default(), hashing: Default::default() }
     }
 
-    pub fn is_set_up(&self) -> Result<bool> {
-        Ok(self.store.secret(PASSWORD)?.is_some())
+    pub async fn is_set_up(&self) -> Result<bool> {
+        self.db(|store| Ok(store.secret(PASSWORD)?.is_some())).await
     }
 
     /// used by the cli, logs everyone out
     pub async fn set_password(&self, password: &str) -> std::result::Result<(), Refused> {
         let hash = new_hash(password).await?;
-        self.store.clear_sessions()?;
-        Ok(self.store.set_secret(PASSWORD, Some(&hash))?)
+        self.db(move |store| {
+            store.clear_sessions()?;
+            store.set_secret(PASSWORD, Some(&hash))
+        })
+        .await?;
+        Ok(())
     }
 
     /// first visitor sets the password
     pub async fn set_up(&self, password: &str, from: IpAddr) -> std::result::Result<String, Refused> {
         self.count_try(from)?;
         let _guard = self.hashing.lock().await;
-        if self.is_set_up()? {
+        if self.is_set_up().await? {
             return Err(Refused::AlreadySetUp);
         }
         let hash = new_hash(password).await?;
-        self.store.set_secret(PASSWORD, Some(&hash))?;
-        Ok(self.new_session()?)
+        self.db(move |store| store.set_secret(PASSWORD, Some(&hash))).await?;
+        Ok(self.new_session().await?)
     }
 
     pub async fn log_in(&self, password: &str, from: IpAddr) -> std::result::Result<String, Refused> {
         self.count_try(from)?;
         let _guard = self.hashing.lock().await;
         self.verify(password).await?;
-        Ok(self.new_session()?)
+        Ok(self.new_session().await?)
     }
 
     pub async fn change_password(
@@ -86,50 +90,66 @@ impl Auth {
         let _guard = self.hashing.lock().await;
         self.verify(current).await?;
         let hash = new_hash(password).await?;
+        let token = digest(token);
         // sessions first: if the second write fails, nobody stays logged in who shouldn't
-        self.store.remove_other_sessions(&digest(token))?;
-        self.store.set_secret(PASSWORD, Some(&hash))?;
+        self.db(move |store| {
+            store.remove_other_sessions(&token)?;
+            store.set_secret(PASSWORD, Some(&hash))
+        })
+        .await?;
         Ok(())
     }
 
     async fn verify(&self, password: &str) -> std::result::Result<(), Refused> {
-        let hash = self.store.secret(PASSWORD)?.ok_or(Refused::NotSetUp)?;
+        let hash = self.db(|store| store.secret(PASSWORD)).await?.ok_or(Refused::NotSetUp)?;
         let password = password.to_string();
         let right = blocking(move || Ok(argon2()?.verify_password(password.as_bytes(), hash.as_str()).is_ok())).await?;
         if right { Ok(()) } else { Err(Refused::WrongPassword) }
     }
 
-    fn new_session(&self) -> Result<String> {
+    async fn new_session(&self) -> Result<String> {
         let mut random = [0; 32];
         getrandom::fill(&mut random)?;
         let token = hex(&random);
-        if let Err(error) = self.store.add_session(&digest(&token), now()) {
-            let hash = self.store.secret(PASSWORD)?.ok_or(error)?;
-            self.unsaved.lock().unwrap().push((digest(&token), hash));
+        let hashed = digest(&token);
+        let added = self
+            .db(move |store| match store.add_session(&hashed, now()) {
+                Ok(()) => Ok(None),
+                Err(error) => Ok(Some(store.secret(PASSWORD)?.ok_or(error)?)),
+            })
+            .await?;
+        if let Some(hash) = added {
+            self.unsaved.lock().unwrap().push((hashed, hash));
         }
         Ok(token)
     }
 
-    pub fn knows(&self, token: &str) -> bool {
+    pub async fn knows(&self, token: &str) -> bool {
         let token = digest(token);
-        self.store.has_session(&token, now()).unwrap_or(false) || self.knows_unsaved(&token)
-    }
-
-    fn knows_unsaved(&self, token: &[u8; 32]) -> bool {
-        let unsaved = self.unsaved.lock().unwrap();
-        let Some((_, hash)) = unsaved.iter().find(|(known, _)| known == token) else { return false };
+        if self.db(move |store| store.has_session(&token, now())).await.unwrap_or(false) {
+            return true;
+        }
+        let hash = self.unsaved.lock().unwrap().iter().find(|(known, _)| *known == token).map(|(_, hash)| hash.clone());
+        let Some(hash) = hash else { return false };
         // a password change ends these too, even from another process
-        self.store.secret(PASSWORD).is_ok_and(|now| now.as_ref() == Some(hash))
+        self.db(|store| store.secret(PASSWORD)).await.is_ok_and(|now| now.as_ref() == Some(&hash))
     }
 
-    pub fn log_out(&self, token: &str) -> Result<()> {
+    pub async fn log_out(&self, token: &str) -> Result<()> {
         let token = digest(token);
-        let mut unsaved = self.unsaved.lock().unwrap();
-        if let Some(place) = unsaved.iter().position(|(known, _)| *known == token) {
-            unsaved.swap_remove(place);
+        let removed = {
+            let mut unsaved = self.unsaved.lock().unwrap();
+            unsaved.iter().position(|(known, _)| *known == token).map(|place| unsaved.swap_remove(place))
+        };
+        if removed.is_some() {
             return Ok(());
         }
-        self.store.remove_session(&token)
+        self.db(move |store| store.remove_session(&token)).await
+    }
+
+    async fn db<T: Send + 'static>(&self, work: impl FnOnce(&Store) -> Result<T> + Send + 'static) -> Result<T> {
+        let store = self.store.clone();
+        blocking(move || work(&store)).await
     }
 
     /// per visitor, otherwise a stranger could lock the owner out
@@ -210,24 +230,24 @@ mod tests {
         let db = rusqlite::Connection::open(dir.path().join("blups.db")).unwrap();
         db.execute_batch("DROP TABLE sessions").unwrap();
         let token = auth.log_in("correct horse", HOME).await.unwrap();
-        assert!(auth.knows(&token) && !auth.knows("made up"));
+        assert!(auth.knows(&token).await && !auth.knows("made up").await);
         // set-password runs in another process
         auth.store.set_secret(PASSWORD, None).unwrap();
-        assert!(!auth.knows(&token));
+        assert!(!auth.knows(&token).await);
 
         auth.set_up("another one", HOME).await.unwrap();
         let token = auth.log_in("another one", HOME).await.unwrap();
-        auth.log_out(&token).unwrap();
-        assert!(!auth.knows(&token));
+        auth.log_out(&token).await.unwrap();
+        assert!(!auth.knows(&token).await);
     }
 
-    #[test]
-    fn tokens_are_stored_as_hashes() {
+    #[tokio::test]
+    async fn tokens_are_stored_as_hashes() {
         let (_dir, auth) = auth();
-        let token = auth.new_session().unwrap();
+        let token = auth.new_session().await.unwrap();
         assert_eq!(token.len(), 64);
-        assert!(auth.knows(&token));
+        assert!(auth.knows(&token).await);
         assert!(!auth.store.has_session(token.as_bytes(), now()).unwrap());
-        assert!(!auth.knows(&auth.new_session().unwrap()[1..]));
+        assert!(!auth.knows(&auth.new_session().await.unwrap()[1..]).await);
     }
 }

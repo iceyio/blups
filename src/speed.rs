@@ -29,5 +29,6 @@ pub async fn check(client: &Client, url: &str, guessed: bool) -> Check {
         Some(url) => client.get(url).send().await.ok().map(|response| response.status().as_u16()),
         None => None,
     };
-    Check { at, ms: status.map(|_| began.elapsed().as_millis() as u32), status, guessed }
+    let ms = status.filter(|&code| code < 500).map(|_| began.elapsed().as_millis() as u32);
+    Check { at, ms, status, guessed }
 }

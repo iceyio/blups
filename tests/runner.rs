@@ -299,3 +299,36 @@ async fn a_crash_is_saved_and_the_next_run_is_followed() {
     };
     tokio::time::timeout(Duration::from_secs(5), followed()).await.expect("its new run is followed");
 }
+
+#[tokio::test(start_paused = true)]
+async fn no_check_burst_after_docker_outage() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let seen = hits.clone();
+    let app = Router::new().route(
+        "/",
+        get(async move || {
+            seen.fetch_add(1, Ordering::Relaxed);
+            "hello"
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+
+    let mut c = FakeContainer::new("gitea", "web");
+    c.labels.insert("blups.url".into(), url);
+    let setup = setup(vec![c]).await;
+    setup.until("first check", |s| s.projects.iter().any(|p| p.speed.ms.is_some())).await;
+
+    setup.fake.cut(true);
+    setup.until("outage", |s| !s.docker_ok).await;
+    tokio::time::sleep(Duration::from_secs(180)).await;
+
+    hits.store(0, Ordering::Relaxed);
+    setup.fake.cut(false);
+    setup.until("return", |s| s.docker_ok).await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert!(hits.load(Ordering::Relaxed) <= 1, "got {} checks in 10s", hits.load(Ordering::Relaxed));
+}

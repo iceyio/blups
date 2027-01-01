@@ -136,7 +136,9 @@ async fn run_world(
         if matches!(input, Input::Tick) {
             seconds += 1;
             if seconds.is_multiple_of(300) {
-                world.known().into_iter().for_each(|known| shared.queue(DbWork::RefreshUsual(known.key)));
+                for known in world.known() {
+                    shared.queue(DbWork::RefreshUsual { project: known.key, generation: known.speed_generation });
+                }
             }
             if seconds % 3600 == 1 {
                 shared.queue(DbWork::Tidy);

@@ -17,7 +17,7 @@ use rust_embed::Embed;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
 use tokio::sync::broadcast::error::RecvError;
-use tokio::time::{MissedTickBehavior, interval, sleep};
+use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep};
 
 use crate::auth::{Auth, Refused};
 use crate::docker::{DockerError, LogLine};
@@ -35,6 +35,7 @@ const LINES: usize = 200;
 const LINES_FROM: usize = 1000;
 const BEFORE_MARKER: Ms = 2 * 60_000;
 const MAX_NAME: usize = 80;
+const PULSE: Duration = Duration::from_secs(30);
 
 struct App {
     handle: Handle,
@@ -156,8 +157,11 @@ fn from_own_page(method: &Method, headers: &HeaderMap) -> bool {
 }
 
 async fn only_with_session(State(app): Shared, mut request: Request, next: Next) -> Answer<Response> {
-    let token = token(request.headers()).filter(|token| app.auth.knows(token));
-    let Some(token) = token else { return Err(Failure(StatusCode::UNAUTHORIZED, "log in first.")) };
+    let found = match token(request.headers()) {
+        Some(token) if app.auth.knows(&token).await => Some(token),
+        _ => None,
+    };
+    let Some(token) = found else { return Err(Failure(StatusCode::UNAUTHORIZED, "log in first.")) };
     request.extensions_mut().insert(Token(token));
     Ok(next.run(request).await)
 }
@@ -176,9 +180,13 @@ fn with_cookie(headers: &HeaderMap, token: &str, seconds: i64) -> Response {
 }
 
 async fn session(State(app): Shared, headers: HeaderMap) -> Answer<Response> {
-    let state = if token(&headers).is_some_and(|token| app.auth.knows(&token)) {
+    let known = match token(&headers) {
+        Some(token) => app.auth.knows(&token).await,
+        None => false,
+    };
+    let state = if known {
         "ok"
-    } else if app.auth.is_set_up()? {
+    } else if app.auth.is_set_up().await? {
         "login"
     } else {
         "setup"
@@ -220,7 +228,7 @@ async fn login(State(app): Shared, peer: Peer, headers: HeaderMap, Json(body): J
 }
 
 async fn logout(State(app): Shared, headers: HeaderMap, Extension(token): Extension<Token>) -> Answer<Response> {
-    app.auth.log_out(&token.0)?;
+    app.auth.log_out(&token.0).await?;
     let mut response = with_cookie(&headers, "", 0);
     *response.status_mut() = StatusCode::NO_CONTENT;
     *response.body_mut() = Default::default();
@@ -254,19 +262,31 @@ fn cbor(value: &impl Serialize) -> Message {
 async fn send_all(mut socket: WebSocket, app: &App, token: Token, messages: impl Stream<Item = Message> + Send) {
     let mut messages = pin!(messages);
     // pings, so sleeping laptops don't count as open pages
-    let mut pulse = interval(Duration::from_secs(30));
+    let mut pulse = interval_at(Instant::now() + PULSE, PULSE);
     pulse.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut waiting = false;
     loop {
         let message = tokio::select! {
             message = messages.next() => message,
-            _ = pulse.tick() => app.auth.knows(&token.0).then(|| Message::Ping(Default::default())),
+            _ = pulse.tick() => {
+                if waiting || !app.auth.knows(&token.0).await {
+                    None
+                } else {
+                    waiting = true;
+                    Some(Message::Ping(Default::default()))
+                }
+            }
             received = socket.recv() => match received {
+                Some(Ok(Message::Pong(_))) => {
+                    waiting = false;
+                    continue;
+                }
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => None,
                 Some(Ok(_)) => continue,
-                _ => None,
             },
         };
         let Some(message) = message else { return };
-        if !matches!(tokio::time::timeout(Duration::from_secs(30), socket.send(message)).await, Ok(Ok(()))) {
+        if !matches!(tokio::time::timeout(PULSE, socket.send(message)).await, Ok(Ok(()))) {
             return;
         }
     }

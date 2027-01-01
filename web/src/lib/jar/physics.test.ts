@@ -212,3 +212,16 @@ test('a tangled jelly gets loose by itself', () => {
   expect(broken(sim)).toEqual([])
   expectAreas(sim)
 })
+
+test('tight floor still places every jelly with non-zero area', () => {
+  const sim = new JarSim(340, 424, 45)
+  sim.set([jelly('gitea', 300), jelly('discourse', 200)])
+  run(sim)
+  expect(sim.bodies.length).toBe(2)
+  for (const body of sim.bodies) {
+    expect(shape(body.points).area, body.key).toBeGreaterThan(100)
+    for (const { x, y } of body.points) {
+      expect(x >= 0 && x <= 340 && y >= 0 && y <= 45, `${body.key} at ${x}, ${y}`).toBe(true)
+    }
+  }
+})

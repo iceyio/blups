@@ -36,10 +36,8 @@ export const container = (name: string, more: Partial<ContainerNow> = {}): Conta
   name,
   mem: 1e8,
   cpu: 1,
-  limit: null,
   state: 'running',
   exitCode: null,
-  logDriver: 'json-file',
   started: null,
   ...more,
 })

@@ -9,7 +9,7 @@ import Panel from './Panel.svelte'
 const NOW = new Date(2026, 11, 27, 14, 31).getTime()
 const START = new Date(2026, 11, 27, 14, 2).getTime()
 const incident = (more: Partial<Incident> = {}): Incident => ({
-  id: 7, project: 'gitea', kind: 'slow', start: START, end: null, count: 1, container: null, exitCode: null, oom: false, read: false, before: [], lines: [], ...more,
+  id: 7, project: 'gitea', kind: 'slow', start: START, end: null, count: 1, container: null, exitCode: null, oom: false, read: false, lines: [], ...more,
 })
 const line = (at: number, text: string) => ({ at, container: 'gitea-web-1', err: false, text, cut: false })
 const none = { lines: [], unreadable: [] }

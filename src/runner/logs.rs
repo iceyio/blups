@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -117,7 +117,7 @@ pub(super) async fn collect_logs(shared: Arc<Shared>, id: i64, project: String, 
         let query = LogQuery { since: Some(from), until: Some(until), ..Default::default() };
         let read = shared.read(&container, query, |line| {
             around.push(line);
-            true
+            around.after.len() < INCIDENT_LINES / 2
         });
         _ = read.await;
         lines.extend(around.lines());
@@ -253,7 +253,11 @@ impl Handle {
             let mut readers = JoinSet::new();
             loop {
                 listed.borrow_and_update();
-                for c in shared.containers_of(&project) {
+                while readers.try_join_next().is_some() {}
+                let current = shared.containers_of(&project);
+                let live: HashSet<&str> = current.iter().map(|c| c.id.as_str()).collect();
+                runs.retain(|id, _| live.contains(id.as_str()));
+                for c in current {
                     let known = runs.insert(c.id.clone(), c.started);
                     if known == Some(c.started) {
                         continue;
@@ -300,5 +304,119 @@ mod tests {
         (0..2000).for_each(|at| around.push(line(at)));
         let kept: Vec<Ms> = around.lines().iter().map(|line| line.at).collect();
         assert_eq!(kept, (750..1250).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn collect_logs_saves_window_and_stops_early() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+        use tokio::sync::{mpsc, watch};
+
+        use crate::config::{Config, Endpoint};
+        use crate::docker::{Container, Docker, Health};
+        use crate::project::group_key;
+        use crate::speed::client;
+        use crate::store::Store;
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("docker.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let moment: Ms = 1_800_000_000_000;
+        let written = Arc::new(AtomicUsize::new(0));
+        let sent = written.clone();
+        let total = 300 + 250 + 10_000;
+
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    let Ok(byte) = stream.read_u8().await else { return };
+                    head.push(byte);
+                }
+                if String::from_utf8_lossy(&head).starts_with("GET /version ") {
+                    let body = r#"{"Version":"29","ApiVersion":"1.44","MinAPIVersion":"1.40"}"#;
+                    let answer = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                    _ = stream.write_all(answer.as_bytes()).await;
+                    continue;
+                }
+                let answer = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+                if stream.write_all(answer.as_bytes()).await.is_err() {
+                    return;
+                }
+                let pad = "x".repeat(512);
+                for n in 0..total {
+                    let at = moment - 300 + n as Ms;
+                    let ts = jiff::Timestamp::from_millisecond(at).unwrap();
+                    let line = format!("{ts} line {n} {pad}\n");
+                    let mut frame = Vec::with_capacity(8 + line.len());
+                    frame.extend([1, 0, 0, 0]);
+                    frame.extend((line.len() as u32).to_be_bytes());
+                    frame.extend(line.as_bytes());
+                    let chunk = format!("{:x}\r\n", frame.len());
+                    if stream.write_all(chunk.as_bytes()).await.is_err()
+                        || stream.write_all(&frame).await.is_err()
+                        || stream.write_all(b"\r\n").await.is_err()
+                    {
+                        break;
+                    }
+                    sent.fetch_add(1, Ordering::Relaxed);
+                }
+                _ = stream.write_all(b"0\r\n\r\n").await;
+            }
+        });
+
+        let c = Container {
+            id: "c1".into(),
+            name: "gitea-web-1".into(),
+            labels: [("com.docker.compose.project".into(), "gitea".into())].into(),
+            state: RunState::Running,
+            exit_code: None,
+            health: Health::None,
+            mem_limit: None,
+            tty: false,
+            attach_stdin: false,
+            auto_remove: false,
+            stop_signal: None,
+            log_driver: "json-file".into(),
+            created: 0,
+            started: Some(0),
+        };
+        let mut listed_map = HashMap::new();
+        listed_map.insert(c.id.clone(), c.clone());
+        let project = group_key(&c);
+        let (messages, _) = mpsc::unbounded_channel();
+        let (db, mut db_rx) = mpsc::unbounded_channel();
+        let (listed, _) = watch::channel(Arc::new(listed_map));
+        let (watchers, _) = watch::channel(0);
+        let shared = Arc::new(Shared {
+            docker: Docker::new(Endpoint::Unix(socket.clone())),
+            store: Store::open(&dir.path().join("data")).unwrap(),
+            client: client().unwrap(),
+            config: Config {
+                docker: Endpoint::Unix(socket),
+                data: dir.path().join("data"),
+                proc: "/proc".into(),
+                listen: String::new(),
+            },
+            messages,
+            db,
+            listed,
+            watchers,
+            relist: Default::default(),
+            tails: Default::default(),
+        });
+
+        collect_logs(shared, 42, project, moment - 10_000, moment + 10_000).await;
+        match db_rx.recv().await.unwrap() {
+            DbWork::SaveLines(42, lines) => {
+                assert_eq!(lines.len(), INCIDENT_LINES);
+                assert_eq!(lines.first().unwrap().at, moment - 250);
+                assert_eq!(lines.last().unwrap().at, moment + 249);
+            }
+            _ => panic!("expected SaveLines"),
+        }
+        let sent = written.load(Ordering::Relaxed);
+        assert!(sent < total, "expected early stop before sending all {total} lines, sent {sent}");
     }
 }

@@ -226,3 +226,33 @@ async fn a_changed_container_is_inspected_again() {
     let update = br#"{"Type":"container","Action":"update","Actor":{"ID":"abc123","Attributes":{}},"timeNano":1}"#;
     assert_eq!(DockerEvent::parse(update).unwrap().action, Action::Update);
 }
+
+#[tokio::test(start_paused = true)]
+async fn hung_streams_time_out() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("docker.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                let Ok(byte) = stream.read_u8().await else { return };
+                head.push(byte);
+            }
+            if String::from_utf8_lossy(&head).starts_with("GET /version ") {
+                let body = VERSION;
+                let answer = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                _ = stream.write_all(answer.as_bytes()).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        }
+    });
+    let docker = Docker::new(Endpoint::Unix(path));
+    assert_eq!(docker.version().await.unwrap(), "29.10.2");
+    assert!(matches!(docker.events(None).await, Err(DockerError::TimedOut)));
+    assert!(matches!(docker.logs("abc123", LogQuery::default()).await, Err(DockerError::TimedOut)));
+}

@@ -149,18 +149,19 @@ pub(super) async fn run_checks(shared: Arc<Shared>, snapshots: watch::Receiver<A
         if !snapshot.docker_ok {
             continue;
         }
+        let now = Instant::now();
         let mut due = HashMap::new();
         for p in snapshot.projects.iter().filter(|p| p.presence == Presence::Running) {
             let Some(url) = p.speed.url.as_ref().or(p.speed.guess.as_ref()) else { continue };
             let id = (p.key.clone(), url.clone());
             // spread out new checks
-            let first = Instant::now() + Duration::from_millis(700 * (due.len() as u64 % 40));
+            let first = now + Duration::from_millis(700 * (due.len() as u64 % 40));
             let at = next.get(&id).copied().unwrap_or(first);
-            if at > Instant::now() {
+            if at > now {
                 due.insert(id, at);
                 continue;
             }
-            due.insert(id, at + CHECK_EVERY);
+            due.insert(id, now + CHECK_EVERY);
             let (shared, project, url) = (shared.clone(), p.key.clone(), url.clone());
             let guessed = p.speed.guessed;
             tokio::spawn(async move {

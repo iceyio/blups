@@ -45,7 +45,6 @@ pub struct Incident {
     pub oom: bool,
     /// only `mark_read` changes this
     pub read: bool,
-    pub before: Vec<Minute>,
     pub lines: Vec<LogLine>,
 }
 

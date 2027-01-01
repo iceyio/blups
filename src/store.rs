@@ -177,28 +177,15 @@ impl Store {
         Ok(color)
     }
 
-    /// keeps `before` from the first save
     pub fn save_incident(&self, i: &Incident) -> Result<()> {
         let lines = if i.lines.is_empty() { None } else { Some(cbor(&i.lines)?) };
         self.db().execute(
-            "INSERT INTO incidents (id, project, kind, start, end, count, container, exit_code, oom, before, lines)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "INSERT INTO incidents (id, project, kind, start, end, count, container, exit_code, oom, lines)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT (id) DO UPDATE SET end = excluded.end, count = excluded.count,
                 container = excluded.container, exit_code = excluded.exit_code, oom = excluded.oom,
                 lines = coalesce(excluded.lines, lines)",
-            params![
-                i.id,
-                i.project,
-                i.kind as u8,
-                i.start,
-                i.end,
-                i.count,
-                i.container,
-                i.exit_code,
-                i.oom,
-                cbor(&i.before)?,
-                lines
-            ],
+            params![i.id, i.project, i.kind as u8, i.start, i.end, i.count, i.container, i.exit_code, i.oom, lines],
         )?;
         Ok(())
     }
@@ -221,7 +208,7 @@ impl Store {
     pub fn incidents(&self, project: &str) -> Result<Vec<Incident>> {
         let db = self.db();
         let mut query = db.prepare_cached(
-            "SELECT id, project, kind, start, end, count, container, exit_code, oom, read, NULL, NULL
+            "SELECT id, project, kind, start, end, count, container, exit_code, oom, read, NULL
              FROM incidents WHERE project = ? ORDER BY start DESC, id DESC",
         )?;
         let mut rows = query.query([project])?;
@@ -235,7 +222,7 @@ impl Store {
     pub fn incident(&self, id: i64) -> Result<Option<Incident>> {
         let db = self.db();
         let mut query = db.prepare_cached(
-            "SELECT id, project, kind, start, end, count, container, exit_code, oom, read, before, lines
+            "SELECT id, project, kind, start, end, count, container, exit_code, oom, read, lines
              FROM incidents WHERE id = ?",
         )?;
         let mut rows = query.query([id])?;
@@ -344,8 +331,11 @@ COMMIT;";
 
 fn no_room(error: &StoreError) -> bool {
     use ErrorCode::{CannotOpen, DiskFull, ReadOnly, SystemIoFailure};
-    let code = error.downcast_ref::<rusqlite::Error>().and_then(rusqlite::Error::sqlite_error_code);
-    matches!(code, Some(CannotOpen | DiskFull | ReadOnly | SystemIoFailure))
+    use std::io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem, StorageFull};
+    let sqlite = error.downcast_ref::<rusqlite::Error>().and_then(rusqlite::Error::sqlite_error_code);
+    let io = error.downcast_ref::<std::io::Error>().map(std::io::Error::kind);
+    matches!(sqlite, Some(CannotOpen | DiskFull | ReadOnly | SystemIoFailure))
+        || matches!(io, Some(PermissionDenied | ReadOnlyFilesystem | StorageFull))
 }
 
 fn incident(row: &Row) -> Result<Incident> {
@@ -365,8 +355,7 @@ fn incident(row: &Row) -> Result<Incident> {
         exit_code: row.get(7)?,
         oom: row.get(8)?,
         read: row.get(9)?,
-        before: from_cbor(row.get(10)?)?,
-        lines: from_cbor(row.get(11)?)?,
+        lines: from_cbor(row.get(10)?)?,
     })
 }
 
@@ -413,7 +402,6 @@ mod tests {
             exit_code: Some(137),
             oom: true,
             read: false,
-            before: vec![minute(start - 60_000, Some(90)), minute(start, None)],
             lines: vec![LogLine { at: start, container: "web".into(), err: true, text: "oh nö".into(), cut: false }],
         }
     }
@@ -425,7 +413,7 @@ mod tests {
         store.save_incident(&saved).unwrap();
         assert_eq!(store.incident(NOW).unwrap(), Some(saved.clone()));
         assert_eq!(store.incident(1).unwrap(), None);
-        let short = Incident { before: vec![], lines: vec![], ..saved.clone() };
+        let short = Incident { lines: vec![], ..saved.clone() };
         assert_eq!(store.incidents(&saved.project).unwrap(), [short]);
         assert_eq!(store.projects_with_incidents().unwrap(), [saved.project]);
     }
@@ -604,5 +592,50 @@ mod tests {
         let failed = (0..10_000).find_map(|n| store.add_minute("gitea", &minute(NOW + n, None)).err());
         assert!(failed.is_some());
         assert_eq!(store.incidents(&incident(1, 1).project).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn no_room_recognises_io_errors() {
+        use std::io::ErrorKind;
+        for kind in [ErrorKind::ReadOnlyFilesystem, ErrorKind::PermissionDenied, ErrorKind::StorageFull] {
+            let error: StoreError = Box::new(std::io::Error::new(kind, "no"));
+            assert!(no_room(&error), "{kind:?}");
+        }
+        let other: StoreError = Box::new(std::io::Error::new(ErrorKind::NotFound, "missing"));
+        assert!(!no_room(&other));
+    }
+
+    #[test]
+    fn read_only_data_dir_opens_for_reading() {
+        let (dir, store) = open();
+        store.save_incident(&incident(NOW, NOW)).unwrap();
+        drop(store);
+
+        let data = dir.path().join("data");
+        let db = data.join("blups.db");
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o400)).unwrap();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let opened = Store::open(&data);
+        let read = opened.as_ref().ok().and_then(|s| s.incident(NOW).ok().flatten());
+        let write_err = opened.as_ref().ok().and_then(|s| s.add_minute("gitea", &minute(NOW, None)).err());
+
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        assert!(read.is_some(), "existing data can still be read");
+        if is_root() {
+            return;
+        }
+        assert!(write_err.is_some(), "writes fail in read-only fallback");
+    }
+
+    fn is_root() -> bool {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|text| {
+                text.lines().find(|line| line.starts_with("Uid:"))?.split_whitespace().nth(1).map(|u| u == "0")
+            })
+            .unwrap_or(false)
     }
 }

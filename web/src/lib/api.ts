@@ -19,10 +19,8 @@ export type ContainerNow = {
   name: string
   mem: number
   cpu: number
-  limit: number | null
   state: 'running' | 'paused' | 'restarting' | 'exited' | 'created' | 'dead'
   exitCode: number | null
-  logDriver: string
   started: number | null
 }
 
@@ -71,7 +69,6 @@ export type Incident = {
   exitCode: number | null
   oom: boolean
   read: boolean
-  before: Minute[]
   lines: LogLine[]
 }
 

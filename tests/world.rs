@@ -121,7 +121,7 @@ impl Sim {
 
     /// 30 checks, enough for a usual time
     fn learn(&mut self, project: &str, ms: u32) {
-        self.send(Input::Usual { project: project.into(), usual: Usual { ms: Some(ms), checks: 30 } });
+        self.send(Input::Usual { project: project.into(), generation: 0, usual: Usual { ms: Some(ms), checks: 30 } });
         self.check(project, Some(ms), 200, false);
     }
 }
@@ -243,8 +243,8 @@ fn numbers_come_from_the_containers() {
     }
     let gitea = sim.project("gitea");
     assert_eq!((gitea.mem, gitea.cpu), (400, 50.0));
-    let of: Vec<_> = gitea.containers.iter().map(|c| (c.name.as_str(), c.mem, c.cpu, c.limit)).collect();
-    assert_eq!(of, [("gitea-a", 150, 25.0, None), ("gitea-b", 250, 25.0, Some(1000))]);
+    let of: Vec<_> = gitea.containers.iter().map(|c| (c.name.as_str(), c.mem, c.cpu)).collect();
+    assert_eq!(of, [("gitea-a", 150, 25.0), ("gitea-b", 250, 25.0)]);
     sim.event("a", Action::Kill { signal: "15".into() });
     sim.event("a", Action::Die { exit_code: 143 });
     assert_eq!(sim.project("gitea").mem, 250);
@@ -318,8 +318,6 @@ fn ram_marker_is_jump_start() {
     assert_eq!((gitea.marker, gitea.was_mem), (Some(T + 2 * MINUTE), Some((T + 2 * MINUTE, 550 * MB))));
     let saves = sim.saves();
     assert_eq!((saves.len(), saves[0].kind, saves[0].start), (1, Kind::RamJump, T + 2 * MINUTE));
-    assert_eq!(saves[0].before.len(), 10);
-    assert_eq!(saves[0].before.last().unwrap().at, T + MINUTE);
 
     sim.mem("a", 540 * MB);
     sim.wait(2 * MINUTE);
@@ -586,7 +584,7 @@ fn a_paused_project_owes_no_answer() {
 #[test]
 fn stored_times_are_proof() {
     let mut sim = Sim::with(&[gitea()]);
-    sim.send(Input::Usual { project: "gitea".into(), usual: Usual { ms: Some(90), checks: 500 } });
+    sim.send(Input::Usual { project: "gitea".into(), generation: 0, usual: Usual { ms: Some(90), checks: 500 } });
     sim.check("gitea", None, 0, false);
     sim.check("gitea", None, 0, false);
     assert_eq!(sim.project("gitea").problems, [Problem::NotAnswering]);
@@ -595,7 +593,7 @@ fn stored_times_are_proof() {
 #[test]
 fn learning_until_30_checks() {
     let mut sim = Sim::with(&[gitea()]);
-    sim.send(Input::Usual { project: "gitea".into(), usual: Usual { ms: Some(90), checks: 27 } });
+    sim.send(Input::Usual { project: "gitea".into(), generation: 0, usual: Usual { ms: Some(90), checks: 27 } });
     for _ in 0..2 {
         sim.check("gitea", Some(900), 200, false);
         assert_eq!(sim.project("gitea").speed.state, SpeedState::Learning);
@@ -755,4 +753,32 @@ fn a_new_incident_never_takes_the_id_of_a_saved_one() {
     sim.send(Input::Settings { project: "gitea".into(), settings: Settings::default() });
     sim.event("a", Action::Die { exit_code: 1 });
     assert_eq!(sim.saves().last().unwrap().id, T + 5 * MINUTE + 1);
+}
+
+#[test]
+fn docker_down_unfollows_immediately() {
+    let mut sim = Sim::with(&[container("a", "gitea"), container("b", "discourse")]);
+    sim.effects.clear();
+    sim.send(Input::DockerUp(false));
+    let mut unfollowed: Vec<_> = sim
+        .effects
+        .iter()
+        .filter_map(|e| if let Effect::Unfollow(id) = e { Some(id.as_str()) } else { None })
+        .collect();
+    unfollowed.sort();
+    assert_eq!(unfollowed, ["a", "b"]);
+}
+
+#[test]
+fn stale_usual_is_ignored_after_url_change() {
+    let mut sim = Sim::with(&[gitea()]);
+    sim.learn("gitea", 90);
+    let settings = Settings { url: Some("http://web:3000".into()), ..Default::default() };
+    sim.send(Input::Settings { project: "gitea".into(), settings });
+    sim.send(Input::Usual { project: "gitea".into(), generation: 0, usual: Usual { ms: Some(90), checks: 500 } });
+    let speed = sim.project("gitea").speed;
+    assert_eq!((speed.state, speed.usual), (SpeedState::Unproven, None));
+    sim.send(Input::Usual { project: "gitea".into(), generation: 1, usual: Usual { ms: Some(40), checks: 30 } });
+    let speed = sim.project("gitea").speed;
+    assert_eq!((speed.state, speed.usual), (SpeedState::Fine, Some(40)));
 }

@@ -26,6 +26,7 @@ async fn site() -> (String, Agents) {
         .route("/never", get(async || tokio::time::sleep(Duration::from_secs(3600)).await))
         .route("/hop/{left}", get(async |Path(left): Path<u32>| Redirect::to(&format!("/hop/{}", left - 1))))
         .route("/hop/0", get(async || "arrived"))
+        .route("/bad", get(async || axum::http::StatusCode::BAD_GATEWAY))
         .with_state(agents.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -52,6 +53,8 @@ async fn follows_five_redirects() {
     assert_eq!((six.status, six.ms), (None, None));
     let missing = check(&client, &format!("{base}/missing"), false).await;
     assert_eq!((missing.status, missing.ms.is_some()), (Some(404), true));
+    let bad = check(&client, &format!("{base}/bad"), false).await;
+    assert_eq!((bad.status, bad.ms), (Some(502), None));
 }
 
 #[tokio::test(start_paused = true)]

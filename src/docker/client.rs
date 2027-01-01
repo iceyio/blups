@@ -178,7 +178,8 @@ impl Docker {
         path: Path<'_>,
     ) -> Result<impl Stream<Item = Result<Bytes, DockerError>> + use<>, DockerError> {
         let uri = self.uri(path).await?;
-        Ok(self.get(uri).await?.into_body().into_data_stream().map_err(unreachable))
+        let response = tokio::time::timeout(TIMEOUT, self.get(uri)).await.map_err(|_| DockerError::TimedOut)??;
+        Ok(response.into_body().into_data_stream().map_err(unreachable))
     }
 
     async fn uri(&self, path: Path<'_>) -> Result<String, DockerError> {

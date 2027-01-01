@@ -7,7 +7,7 @@ const today = (hour: number, minute = 0) => new Date(2026, 11, 27, hour, minute)
 const now = today(14, 31)
 const at = (state: Speed['state'], ms: number | null = 90, usual: number | null = 88): Speed => ({ state, ms, usual, url: 'http://a/', guessed: false, guess: null })
 const incident = (more: Partial<Incident>): Incident => ({
-  id: 1, project: 'gitea', kind: 'slow', start: today(14, 2), end: null, count: 1, container: null, exitCode: null, oom: false, read: false, before: [], lines: [], ...more,
+  id: 1, project: 'gitea', kind: 'slow', start: today(14, 2), end: null, count: 1, container: null, exitCode: null, oom: false, read: false, lines: [], ...more,
 })
 
 test('the numbers, with what is normal when they are not', () => {

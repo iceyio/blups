@@ -253,7 +253,7 @@ test('a new alert is announced once, and opens at its line in the logs', async (
   Object.assign(routes, {
     'GET /api/projects/gitea/incidents': [slowAlert],
     'GET /api/projects/gitea/logs?around=1': { lines: [], unreadable: [], more: false },
-    'GET /api/incidents/7': { ...slowAlert, before: [], lines: [] },
+    'GET /api/incidents/7': { ...slowAlert, lines: [] },
     'POST /api/incidents/7/read': new Response(null, { status: 204 }),
   })
   say([SLOW])

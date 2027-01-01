@@ -79,7 +79,7 @@ async fn run() -> Result<()> {
         .map_err(|error| format!("can't listen on {}: {error}", config.listen))?;
     println!("blups: listening on http://{}", listener.local_addr()?);
     let auth = Arc::new(Auth::new(store.clone()));
-    if !auth.is_set_up()? {
+    if !auth.is_set_up().await? {
         println!("blups: there is no password. run `blups set-password`, or open the page to choose one.");
     }
     let docker = Docker::new(config.docker.clone());

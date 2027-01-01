@@ -238,7 +238,7 @@ fn set_password_reads_a_pipe() {
         std::io::Write::write_all(&mut blups.stdin.take().unwrap(), typed.as_bytes()).unwrap();
         blups.wait().unwrap().success()
     };
-    let is_set_up = || Auth::new(Store::open(dir.path()).unwrap()).is_set_up().unwrap();
+    let is_set_up = || Store::open(dir.path()).unwrap().secret("password").unwrap().is_some();
     assert!(!run("too short\n") && !is_set_up());
     assert!(run("correct horse\n") && is_set_up());
 }
@@ -322,7 +322,6 @@ async fn odd_keys() {
         exit_code: Some(1),
         oom: false,
         read: false,
-        before: vec![],
         lines: vec![],
     };
     site.store.save_incident(&incident).unwrap();
@@ -472,4 +471,47 @@ async fn errors_do_not_leak() {
     let answer = site.get(&format!("/api/projects/{ODD_ENCODED}/logs")).await;
     assert_eq!(answer.status(), 502);
     assert_eq!(answer.json::<Value>().await.unwrap(), json!({"error": "can't reach docker"}));
+}
+
+#[tokio::test(start_paused = true)]
+async fn logout_closes_open_live_socket() {
+    let site = site().await;
+    let mut request = format!("ws://{}/api/live", site.host).into_client_request().unwrap();
+    request.headers_mut().insert("Cookie", site.cookie.as_ref().unwrap().parse().unwrap());
+    let (mut socket, _) = connect_async(request).await.unwrap();
+    // wait for the first snapshot
+    let first = socket.next().await.unwrap().unwrap();
+    assert!(first.is_binary());
+    assert_eq!(site.post("/api/logout", json!({})).await.status(), 204);
+    tokio::time::sleep(Duration::from_secs(31)).await;
+    let closed = loop {
+        match tokio::time::timeout(Duration::from_secs(5), socket.next()).await {
+            Ok(Some(Ok(msg))) if msg.is_close() => break true,
+            Ok(None) | Ok(Some(Err(_))) => break true,
+            Ok(Some(Ok(_))) => continue,
+            Err(_) => break false,
+        }
+    };
+    assert!(closed, "logged-out live socket should close on the next pulse");
+}
+
+#[tokio::test(start_paused = true)]
+async fn unanswered_ping_closes_live_socket() {
+    let site = site().await;
+    let mut request = format!("ws://{}/api/live", site.host).into_client_request().unwrap();
+    request.headers_mut().insert("Cookie", site.cookie.as_ref().unwrap().parse().unwrap());
+    let (mut socket, _) = connect_async(request).await.unwrap();
+    let first = socket.next().await.unwrap().unwrap();
+    assert!(first.is_binary());
+    // do not poll the socket so no pong is sent back
+    tokio::time::sleep(Duration::from_secs(62)).await;
+    let closed = loop {
+        match tokio::time::timeout(Duration::from_secs(5), socket.next()).await {
+            Ok(Some(Ok(msg))) if msg.is_close() => break true,
+            Ok(None) | Ok(Some(Err(_))) => break true,
+            Ok(Some(Ok(_))) => continue,
+            Err(_) => break false,
+        }
+    };
+    assert!(closed, "live socket without pong should close after two pulses");
 }

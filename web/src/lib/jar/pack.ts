@@ -6,7 +6,7 @@ export const MIN_AREA = 50 * 50
 // how much the minimum sizes may add before the small ones get merged
 const MOST_EXTRA = 0.1
 
-export function pack(slots: Slot[], pxPerByte: number, usedPx: number): { alone: string[]; little: string[] } {
+export function pack(slots: Slot[], pxPerByte: number, usedPx: number): string[] {
   const extra = (mem: number) => Math.max(0, MIN_AREA - mem * pxPerByte)
   const small = slots.filter((slot) => !slot.trouble && extra(slot.mem) > 0).sort((a, b) => a.mem - b.mem)
   let alone = slots.reduce((sum, slot) => sum + extra(slot.mem), 0)
@@ -18,6 +18,5 @@ export function pack(slots: Slot[], pxPerByte: number, usedPx: number): { alone:
     shared += mem
   }
   // merging just one does nothing
-  const little = count > 1 ? small.slice(0, count).map((slot) => slot.key) : []
-  return { alone: slots.map((slot) => slot.key).filter((key) => !little.includes(key)), little }
+  return count > 1 ? small.slice(0, count).map((slot) => slot.key) : []
 }
