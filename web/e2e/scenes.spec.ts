@@ -101,8 +101,11 @@ for (const theme of ['butter', 'sky', 'stone', 'pink', 'night']) {
 
 test('setup and login', async ({ page, server, browser }) => {
   await page.goto(server.url)
-  await page.getByText('choose a password.').waitFor()
+  await page.getByRole('button', { name: 'set password' }).waitFor()
   await expectAccessible(page)
+  await page.setViewportSize({ width: 1280, height: 640 })
+  expect(await page.evaluate(() => document.documentElement.scrollHeight)).toBeLessThanOrEqual(640)
+  await page.setViewportSize({ width: 1360, height: 860 })
   await setUp(page, server)
 
   const other = await (await browser.newContext({ viewport: { width: 390, height: 844 } })).newPage()
@@ -112,6 +115,9 @@ test('setup and login', async ({ page, server, browser }) => {
   await other.getByRole('alert').waitFor()
   await expectAccessible(other)
   expect(await other.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
+  await other.setViewportSize({ width: 1280, height: 640 })
+  expect(await other.evaluate(() => document.documentElement.scrollHeight)).toBeLessThanOrEqual(640)
+  await other.setViewportSize({ width: 390, height: 844 })
   await other.getByLabel('password').fill(PASSWORD)
   await other.getByRole('button', { name: 'sign in' }).click()
   await expect(news(other)).toHaveText("no problems detected.")

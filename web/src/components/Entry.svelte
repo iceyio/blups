@@ -27,7 +27,7 @@
 </script>
 
 <!-- one big jelly, cut off by the page -->
-<main class="flex min-h-dvh flex-col items-center justify-center overflow-hidden px-4 pt-22 pb-14 text-on-jelly wide:pt-40">
+<main class="flex min-h-dvh flex-col items-center justify-center overflow-hidden px-4 pt-22 pb-14 text-on-jelly wide:pt-[clamp(5.5rem,12dvh,8rem)]">
   <div class="relative w-full max-w-74 wide:max-w-92">
     <svg
       viewBox="0 0 64 64"
@@ -60,7 +60,6 @@
         {/if}
       </svg>
       <h1 class="text-center text-[44px] leading-none font-semibold wide:mb-2 wide:text-[56px]">blups</h1>
-      {#if setup}<p class="text-center text-lg">choose a password.</p>{/if}
       <!-- password managers want a username -->
       <input type="text" autocomplete="username" value="blups" hidden readonly />
       <label class="grid gap-1">
@@ -73,11 +72,9 @@
           {@attach (node) => node.focus()}
           required
           autocomplete={setup ? 'new-password' : 'current-password'}
-          aria-describedby={setup ? 'password-hint' : undefined}
           oninput={() => (error = '')}
         />
       </label>
-      {#if setup}<p id="password-hint" class="-mt-2">10 characters or more.</p>{/if}
       {#if error}<p role="alert" class="justify-self-start rounded-lg bg-inside px-3 py-1 font-semibold text-bad">{error}</p>{/if}
       <button disabled={busy} class="h-13 rounded-xl bg-on-jelly px-4 text-lg font-semibold text-shine disabled:opacity-60">{setup ? 'set password' : 'sign in'}</button>
     </form>

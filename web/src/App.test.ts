@@ -20,7 +20,7 @@ test('setup asks for a new password', async () => {
   }
   const asked = serve(routes)
   render(App)
-  await screen.findByText('choose a password.')
+  await screen.findByRole('button', { name: 'set password' })
   await userEvent.type(screen.getByLabelText('password'), 'horse{Enter}')
   expect((await screen.findByRole('alert')).textContent).toBe('use 10 characters or more.')
   expect(asked).toContainEqual({ route: 'POST /api/setup', body: { password: 'horse' } })
@@ -37,10 +37,10 @@ test('a password chosen elsewhere turns the setup into a login', async () => {
   }
   serve(routes)
   render(App)
-  await screen.findByText('choose a password.')
+  await screen.findByRole('button', { name: 'set password' })
   routes['GET /api/session'] = { state: 'login' }
   await userEvent.type(screen.getByLabelText('password'), 'correct horse{Enter}')
-  await vi.waitFor(() => expect(screen.queryByText('choose a password.')).toBeNull())
+  await vi.waitFor(() => expect(screen.queryByRole('button', { name: 'set password' })).toBeNull())
   expect(screen.getByRole('alert').textContent).toBe('there is a password already.')
 })
 
@@ -48,10 +48,10 @@ test('coming back to an old setup page', async () => {
   const routes: Record<string, unknown> = { 'GET /api/session': { state: 'setup' } }
   serve(routes)
   render(App)
-  await screen.findByText('choose a password.')
+  await screen.findByRole('button', { name: 'set password' })
   routes['GET /api/session'] = { state: 'login' }
   window.dispatchEvent(new Event('focus'))
-  await vi.waitFor(() => expect(screen.queryByText('choose a password.')).toBeNull())
+  await vi.waitFor(() => expect(screen.queryByRole('button', { name: 'set password' })).toBeNull())
   screen.getByLabelText('password')
 })
 
@@ -69,7 +69,7 @@ test('signed out', async () => {
   FakeSocket.all[0].drop()
   expect((await screen.findByRole('status')).textContent).toBe('lost touch with the server, trying again')
   await screen.findByLabelText('password', {}, { timeout: 3000 })
-  expect(screen.queryByText('choose a password.')).toBeNull()
+  expect(screen.queryByRole('button', { name: 'set password' })).toBeNull()
   expect(screen.queryByText("no problems detected."), 'nothing of the jar is left').toBeNull()
 })
 
