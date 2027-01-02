@@ -85,6 +85,12 @@ test.describe('down', () => {
     await expect(page.getByRole('log')).not.toContainText('GET /')
     await expect(page.getByRole('log')).toContainText('checkpoint')
 
+    const filter = page.getByRole('textbox', { name: 'filter logs' })
+    await filter.fill('no-such-log-line')
+    await expect(page.getByText('no matching log lines.')).toBeVisible()
+    await page.getByRole('button', { name: 'clear filter' }).click()
+    await expect(page.getByRole('log')).toContainText('checkpoint')
+
     await tabTo('button', 'more')
     await press('Enter')
     await tabTo('button', 'settings')

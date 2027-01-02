@@ -25,6 +25,7 @@
 
   let list: HTMLDivElement
   let filter = $state(ALL)
+  let query = $state('')
   let atTop = $state(false)
   let farFromEnd = $state(false)
   let atEnd = true
@@ -37,10 +38,12 @@
   const feed = untrack(() => new LogFeed(projectKey, { isAtEnd: () => atEnd, onAppend: appended, holdPosition }))
 
   const containers = $derived([...new Set(feed.lines.map((line) => line.container))].sort())
+  const needle = $derived(query.toLowerCase())
   const rows = $derived.by(() => {
-    const visible: (Row | { id: 'marker' })[] = filter === ALL ? [...feed.lines] : feed.lines.filter((line) => line.container === filter)
+    let visible: (Row | { id: 'marker' })[] = filter === ALL ? [...feed.lines] : feed.lines.filter((line) => line.container === filter)
+    if (needle) visible = visible.filter((line) => 'text' in line && line.text.toLowerCase().includes(needle))
     // don't show the marker on its own
-    if (marker && (feed.lines.length || !(feed.busy || feed.error))) {
+    if (marker && (visible.length > 0 || (!needle && (feed.lines.length || !(feed.busy || feed.error))))) {
       const place = visible.findIndex((line) => 'at' in line && line.at >= marker.at)
       // if it's first, it probably belongs further up
       if (!startAtEnd || place !== 0 || !feed.hasOlder) visible.splice(place < 0 ? visible.length : place, 0, { id: 'marker' })
@@ -125,9 +128,11 @@
   }
 
   const showFilter = $derived(containers.length > 1 || (several && feed.busy))
+  const showSearch = $derived(feed.lines.length > 0 || query !== '' || (!gone && feed.busy))
   const offerOlder = $derived(feed.hasOlder && atTop && !feed.loadingMore)
   $effect(() => {
     void filter
+    void query
     untrack(() => feed.busy || measure())
   })
 
@@ -149,25 +154,53 @@
 </script>
 
 <div class="flex flex-col gap-3 wide:min-h-0 wide:flex-1">
-  {#if showFilter || feed.paused || offerOlder}
+  {#if showFilter || showSearch || feed.paused || offerOlder}
     <div class="flex flex-wrap items-center gap-x-5 gap-y-2">
-      {#if showFilter}
-        <div class="mr-auto flex items-center gap-2">
-          <span aria-hidden="true">show</span>
-          <Menu
-            label="show {nameOf(filter)}"
-            class="flex max-w-60 items-center gap-2.5 rounded-xl border-2 border-rim bg-inside px-3 py-1.5 hover:bg-page/50"
-          >
-            {#snippet button()}
-              <span class="truncate">{nameOf(filter)}</span>
-              <svg viewBox="0 0 12 8" aria-hidden="true" class="w-3 flex-none fill-none stroke-ink" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="m2 2 4 4 4-4" /></svg>
-            {/snippet}
-            {#snippet items(close)}
-              {#each [ALL, ...containers] as container (container)}
-                <button class="menu-item wrap-anywhere" aria-pressed={filter === container} onclick={() => ((filter = container), close())}>{nameOf(container)}</button>
-              {/each}
-            {/snippet}
-          </Menu>
+      {#if showFilter || showSearch}
+        <div class="mr-auto flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-2">
+          {#if showFilter}
+            <div class="flex items-center gap-2">
+              <span aria-hidden="true">show</span>
+              <Menu
+                label="show {nameOf(filter)}"
+                class="flex max-w-60 items-center gap-2.5 rounded-xl border-2 border-rim bg-inside px-3 py-1.5 hover:bg-page/50"
+              >
+                {#snippet button()}
+                  <span class="truncate">{nameOf(filter)}</span>
+                  <svg viewBox="0 0 12 8" aria-hidden="true" class="w-3 flex-none fill-none stroke-ink" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="m2 2 4 4 4-4" /></svg>
+                {/snippet}
+                {#snippet items(close)}
+                  {#each [ALL, ...containers] as container (container)}
+                    <button class="menu-item wrap-anywhere" aria-pressed={filter === container} onclick={() => ((filter = container), close())}>{nameOf(container)}</button>
+                  {/each}
+                {/snippet}
+              </Menu>
+            </div>
+          {/if}
+          {#if showSearch}
+            <div class="relative min-w-36 flex-1 sm:max-w-60">
+              <input
+                type="text"
+                aria-label="filter logs"
+                placeholder="filter logs"
+                autocapitalize="off"
+                spellcheck="false"
+                bind:value={query}
+                onkeydown={(event) => event.key === 'Escape' && query && (query = '')}
+                class="field pr-8 placeholder:text-soft"
+              />
+              {#if query}
+                <button
+                  type="button"
+                  aria-label="clear filter"
+                  class="absolute top-1/2 right-1.5 grid size-7 -translate-y-1/2 place-content-center rounded-full hover:bg-page/50"
+                  onclick={() => (query = '')}
+                >
+                  <svg viewBox="0 0 12 12" aria-hidden="true" class="size-3 fill-none stroke-ink" stroke-width="2.4" stroke-linecap="round"><path d="M1.5 1.5l9 9M10.5 1.5l-9 9" /></svg>
+                </button>
+              {/if}
+            </div>
+          {/if}
         </div>
       {/if}
       {#if offerOlder}<button class="link" onclick={() => feed.loadOlder()}>load older logs</button>{/if}
@@ -181,6 +214,8 @@
     <p role="alert">{feed.error} <button class="link" onclick={load}>try again</button></p>
   {:else if !feed.busy && !feed.lines.length && !feed.unreadable.length}
     <p class="text-soft">{gone ? 'no log lines were saved.' : 'no log lines yet.'}</p>
+  {:else if !feed.busy && feed.lines.length > 0 && !rows.length}
+    <p class="text-soft">no matching log lines.</p>
   {/if}
   <!-- keeps the scrollbar out of the round corners -->
   <div

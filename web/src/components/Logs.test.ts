@@ -337,3 +337,50 @@ test('older logs have a button only where scrolling cannot load them', async () 
   await vi.waitFor(() => expect(texts()).toEqual(['eight', 'nine']))
   expect(asked.length).toBe(2)
 })
+
+test('text filter matches case-insensitively and combines with container filter and live lines', async () => {
+  const lines = [
+    line(1, 'GET /healthz 200'),
+    line(2, 'Error: timeout', { container: 'gitea-db-1' }),
+    line(3, 'ERROR: retrying'),
+  ]
+  serve({ 'GET /api/projects/gitea/logs': { lines, unreadable: [] } })
+  await open()
+  const input = screen.getByRole('textbox', { name: 'filter logs' })
+  await userEvent.type(input, 'error')
+  expect(texts()).toEqual(['Error: timeout', 'ERROR: retrying'])
+
+  await show('db')
+  expect(texts()).toEqual(['Error: timeout'])
+
+  FakeSocket.all[0].say([
+    line(4, 'GET /ok'),
+    line(5, 'fatal error in query', { container: 'gitea-db-1' }),
+    line(6, 'error elsewhere'),
+  ])
+  await vi.waitFor(() => expect(texts()).toEqual(['Error: timeout', 'fatal error in query']))
+
+  await show('all')
+  expect(texts()).toEqual(['Error: timeout', 'ERROR: retrying', 'fatal error in query', 'error elsewhere'])
+})
+
+test('text filter hides lone marker when nothing matches and clears via button or Escape', async () => {
+  const lines = [line(1, 'boot complete'), line(5, 'listening on 80')]
+  serve({ 'GET /api/projects/gitea/logs?around=3': { lines, unreadable: [], more: false } })
+  await open({ marker: { at: 3, text: '01:02, responses got slow' } })
+  const input = screen.getByRole('textbox', { name: 'filter logs' })
+  await userEvent.type(input, 'nothing-here')
+  expect(screen.getByText('no matching log lines.')).toBeTruthy()
+  expect(screen.queryByText('01:02, responses got slow')).toBeNull()
+  expect(list.parentElement!.className).toContain('hidden')
+
+  await userEvent.click(screen.getByRole('button', { name: 'clear filter' }))
+  expect(texts()).toEqual(['boot complete', '01:02, responses got slow', 'listening on 80'])
+  expect(screen.queryByRole('button', { name: 'clear filter' })).toBeNull()
+
+  await userEvent.type(input, 'boot')
+  expect(texts()).toEqual(['boot complete', '01:02, responses got slow'])
+  await userEvent.keyboard('{Escape}')
+  expect((input as HTMLInputElement).value).toBe('')
+  expect(texts()).toEqual(['boot complete', '01:02, responses got slow', 'listening on 80'])
+})
