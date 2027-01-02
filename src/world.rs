@@ -9,7 +9,7 @@ use crate::model::{Check, Incident, Kind, Minute, Settings, Usual};
 use crate::project::{LabelSettings, group_key, is_one_off, label_settings};
 use crate::readings::{Host, Reading, cpu_pct};
 use crate::rules::{
-    Ending, Face, Named, Problem, SpeedState, ending, face, headline, is_slow, low_disk, median, ram_jump,
+    Ending, Face, Named, Problem, SpeedState, ending, face, headline, is_slow, low_disk, low_memory, median, ram_jump,
 };
 
 const SECOND: Ms = 1000;
@@ -82,6 +82,40 @@ pub enum Effect {
         minute: Minute,
     },
     ForgetSpeed(String),
+    Notify(Notice),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Notice {
+    pub at: Ms,
+    pub state: NoticeState,
+    pub subject: NoticeSubject,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoticeState {
+    Alert,
+    Recovered,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum NoticeSubject {
+    Incident {
+        project_key: String,
+        project_name: String,
+        kind: Kind,
+        container: Option<String>,
+        exit_code: Option<i64>,
+        oom: bool,
+    },
+    HostDisk {
+        disk_pct: u8,
+    },
+    HostMemory {
+        available: u64,
+        total: u64,
+        top_project: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -166,6 +200,7 @@ pub struct World {
     up_at: Ms,
     host: Host,
     disk_low: bool,
+    mem_low: bool,
     containers: BTreeMap<String, Live>,
     projects: BTreeMap<String, Project>,
     /// events for containers we haven't listed yet
@@ -296,7 +331,29 @@ impl World {
             }
             Input::Host(host) => {
                 self.host = host;
-                self.disk_low = low_disk(host.disk_pct, self.disk_low);
+                let next_disk = low_disk(host.disk_pct, self.disk_low);
+                if next_disk != self.disk_low {
+                    self.disk_low = next_disk;
+                    out.push(Effect::Notify(Notice {
+                        at: now,
+                        state: if next_disk { NoticeState::Alert } else { NoticeState::Recovered },
+                        subject: NoticeSubject::HostDisk { disk_pct: host.disk_pct.round().clamp(0.0, 100.0) as u8 },
+                    }));
+                }
+                let next_mem = low_memory(&host, self.mem_low);
+                if next_mem != self.mem_low {
+                    self.mem_low = next_mem;
+                    let top_project = self.top_mem_project();
+                    out.push(Effect::Notify(Notice {
+                        at: now,
+                        state: if next_mem { NoticeState::Alert } else { NoticeState::Recovered },
+                        subject: NoticeSubject::HostMemory {
+                            available: host.mem_available,
+                            total: host.mem_total,
+                            top_project,
+                        },
+                    }));
+                }
             }
             Input::Checked { project, url, result } => self.checked(&project, url, result, &mut out),
             Input::DockerUp(false) => {
@@ -506,7 +563,11 @@ impl World {
         open.service = service.to_string();
         (open.incident.exit_code, open.incident.oom) = (Some(exit_code), oom);
         open.incident.container = Some(live.info.name.clone());
-        out.push(Effect::Save(open.incident.clone()));
+        let saved = open.incident.clone();
+        if let Some(notice) = project.alert_notice(&live.project, &saved) {
+            out.push(notice);
+        }
+        out.push(Effect::Save(saved));
     }
 
     fn checked(&mut self, key: &str, url: String, check: Check, out: &mut Vec<Effect>) {
@@ -536,7 +597,11 @@ impl World {
                 project.close(|open| open.incident.kind == Kind::Slow, since, out);
                 let open = project.begin(key, Kind::NotAnswering, since, &mut self.last_id);
                 self.collect.push(open.logs_around());
-                out.push(Effect::Save(open.incident.clone()));
+                let saved = open.incident.clone();
+                if let Some(notice) = project.alert_notice(key, &saved) {
+                    out.push(notice);
+                }
+                out.push(Effect::Save(saved));
             }
             return;
         };
@@ -557,13 +622,17 @@ impl World {
             }
             slow = is_slow(speed.last3.make_contiguous(), usual);
         }
-        project.close(|open| open.incident.kind == Kind::NotAnswering, check.at, out);
+        project.resolve(key, |open| open.incident.kind == Kind::NotAnswering, check.at, out);
         if !slow {
-            project.close(|open| open.incident.kind == Kind::Slow, check.at, out);
+            project.resolve(key, |open| open.incident.kind == Kind::Slow, check.at, out);
         } else if !project.has(Kind::Slow) {
             let open = project.begin(key, Kind::Slow, since, &mut self.last_id);
             self.collect.push(open.logs_around());
-            out.push(Effect::Save(open.incident.clone()));
+            let saved = open.incident.clone();
+            if let Some(notice) = project.alert_notice(key, &saved) {
+                out.push(notice);
+            }
+            out.push(Effect::Save(saved));
         }
     }
 
@@ -590,7 +659,8 @@ impl World {
                 project.close(|open| open.incident.kind != Kind::Crash, now, out);
             }
             // same service, started after the crash and still up
-            project.close(
+            project.resolve(
+                key,
                 |open| {
                     open.incident.kind == Kind::Crash
                         && own().any(|live| {
@@ -655,6 +725,19 @@ impl World {
             system_mem: used.saturating_sub(projects.iter().map(|p| p.mem).sum()),
             projects,
         }
+    }
+
+    fn top_mem_project(&self) -> Option<String> {
+        self.projects
+            .iter()
+            .filter(|(_, project)| project.settings.is_some() && !project.hidden())
+            .map(|(key, project)| {
+                let mem: u64 = self.containers.values().filter(|live| live.project == *key).map(Live::mem).sum();
+                (mem, project.name(key))
+            })
+            .filter(|(mem, _)| *mem > 0)
+            .max_by_key(|(mem, _)| *mem)
+            .map(|(_, name)| name)
     }
 
     pub fn known(&self) -> Vec<KnownProject> {
@@ -819,10 +902,50 @@ impl Project {
         self.open.last_mut().expect("just pushed")
     }
 
+    fn alert_notice(&self, key: &str, incident: &Incident) -> Option<Effect> {
+        if self.hidden() {
+            return None;
+        }
+        Some(Effect::Notify(Notice {
+            at: incident.start,
+            state: NoticeState::Alert,
+            subject: NoticeSubject::Incident {
+                project_key: key.to_string(),
+                project_name: self.name(key),
+                kind: incident.kind,
+                container: incident.container.clone(),
+                exit_code: incident.exit_code,
+                oom: incident.oom,
+            },
+        }))
+    }
+
     fn close(&mut self, which: impl Fn(&Open) -> bool, now: Ms, out: &mut Vec<Effect>) {
         out.extend(
             self.open.extract_if(.., |open| which(open)).map(|open| Effect::End { id: open.incident.id, at: now }),
         );
+    }
+
+    fn resolve(&mut self, key: &str, which: impl Fn(&Open) -> bool, now: Ms, out: &mut Vec<Effect>) {
+        let hidden = self.hidden();
+        let name = (!hidden).then(|| self.name(key));
+        for open in self.open.extract_if(.., |open| which(open)) {
+            out.push(Effect::End { id: open.incident.id, at: now });
+            if let Some(project_name) = &name {
+                out.push(Effect::Notify(Notice {
+                    at: now,
+                    state: NoticeState::Recovered,
+                    subject: NoticeSubject::Incident {
+                        project_key: key.to_string(),
+                        project_name: project_name.clone(),
+                        kind: open.incident.kind,
+                        container: open.incident.container,
+                        exit_code: open.incident.exit_code,
+                        oom: open.incident.oom,
+                    },
+                }));
+            }
+        }
     }
 
     fn end_minute(&mut self, at: Ms) -> Option<Minute> {
@@ -849,7 +972,7 @@ impl Project {
         out: &mut Vec<Effect>,
     ) {
         let Some(calm) = ram_jump(self.history.make_contiguous(), minute.mem) else {
-            self.close(|open| open.incident.kind == Kind::RamJump, now, out);
+            self.resolve(key, |open| open.incident.kind == Kind::RamJump, now, out);
             return;
         };
         if !self.has(Kind::RamJump) {
@@ -859,7 +982,11 @@ impl Project {
             let open = self.begin(key, Kind::RamJump, start, last_id);
             open.was_mem = was_mem;
             collect.push(open.logs_around());
-            out.push(Effect::Save(open.incident.clone()));
+            let saved = open.incident.clone();
+            if let Some(notice) = self.alert_notice(key, &saved) {
+                out.push(notice);
+            }
+            out.push(Effect::Save(saved));
         }
     }
 }

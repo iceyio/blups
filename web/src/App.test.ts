@@ -91,7 +91,19 @@ const inside = async (projects: ProjectNow[], more: Partial<Snapshot> = {}, rout
       return [[`${of}/logs`, { lines: [], unreadable: [] }], [`${of}/incidents`, []]]
     }),
   )
-  const all: Record<string, unknown> = { 'GET /api/session': { state: 'ok' }, 'GET /api/history': {}, 'GET /api/elsewhere': [], ...known, ...routes }
+  const all: Record<string, unknown> = {
+    'GET /api/session': { state: 'ok' },
+    'GET /api/history': {},
+    'GET /api/elsewhere': [],
+    'GET /api/notifications': {
+      recoveries: true,
+      discord: { enabled: false, webhookUrl: null, hasWebhookUrl: false },
+      telegram: { enabled: false, botToken: null, hasBotToken: false, chatId: '' },
+      email: { enabled: false, host: '', port: 587, security: 'starttls', username: '', password: null, hasPassword: false, from: '', to: '' },
+    },
+    ...known,
+    ...routes,
+  }
   const asked = serve(all)
   render(App)
   await vi.waitFor(() => expect(FakeSocket.all.length).toBe(1))

@@ -10,6 +10,7 @@ repository = "https://github.com/iceyio/blups"
 [dependencies]
 argon2 = "0.6.0"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
+base64 = "0.23.1"
 bytes = "1.12.2"
 ciborium = "0.2.2"
 futures-util = "0.3.34"
@@ -21,11 +22,15 @@ jiff = { version = "1.1.1", default-features = false, features = ["std"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 rust-embed = "8.14.0"
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-native-certs = "0.8.5"
+rustls-pki-types = "1.16.0"
 rustix = { version = "1.1.7", default-features = false, features = ["std", "fs", "termios"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11.3"
-tokio = { version = "1.55.0", features = ["net", "time", "macros", "sync", "rt", "signal"] }
+tokio = { version = "1.55.0", features = ["net", "time", "macros", "sync", "rt", "signal", "io-util"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
 
 [dev-dependencies]
 axum = "0.8"

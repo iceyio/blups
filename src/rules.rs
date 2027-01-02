@@ -138,6 +138,13 @@ pub fn low_disk(disk_pct: f32, active: bool) -> bool {
     disk_pct >= if active { LOW_DISK_CLEAR_PCT } else { LOW_DISK_PCT }
 }
 
+pub fn low_memory(host: &Host, active: bool) -> bool {
+    if host.mem_total == 0 {
+        return false;
+    }
+    if active { host.mem_available * 100 < host.mem_total * 15 } else { host.mem_available * 10 < host.mem_total }
+}
+
 pub fn headline(projects: &[Named], host: &Host, disk_low: bool, now: Ms) -> String {
     let disk_msg = || format!("low disk space. {}% used.", host.disk_pct.round().clamp(0.0, 100.0) as u32);
     if projects.is_empty() {
@@ -425,11 +432,19 @@ mod tests {
     }
 
     #[test]
-    fn host_disk_hysteresis() {
+    fn host_disk_and_memory_hysteresis() {
         assert!(!low_disk(89.9, false));
         assert!(low_disk(90.0, false));
         assert!(low_disk(85.0, true));
         assert!(!low_disk(84.9, true));
+
+        let host = |mem_available, mem_total| Host { mem_available, mem_total, ..Default::default() };
+        assert!(!low_memory(&host(0, 0), false));
+        assert!(!low_memory(&host(0, 0), true));
+        assert!(!low_memory(&host(400, 4000), false));
+        assert!(low_memory(&host(399, 4000), false));
+        assert!(low_memory(&host(599, 4000), true));
+        assert!(!low_memory(&host(600, 4000), true));
     }
 
     #[test]

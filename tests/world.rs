@@ -5,7 +5,7 @@ use blups::docker::{Action, Container, DockerEvent, Health, RunState};
 use blups::model::{Check, Incident, Kind, Minute, Settings, Usual};
 use blups::readings::{Host, Reading};
 use blups::rules::{Face, Problem, SpeedState};
-use blups::world::{Effect, Input, Presence, ProjectNow, World};
+use blups::world::{Effect, Input, Notice, NoticeState, NoticeSubject, Presence, ProjectNow, World};
 
 const T: Ms = 1_800_000_000_000;
 const SECOND: Ms = 1000;
@@ -117,6 +117,10 @@ impl Sim {
             .iter()
             .filter_map(|e| if let Effect::End { id, at } = e { Some((*id, *at)) } else { None })
             .collect()
+    }
+
+    fn notices(&self) -> Vec<Notice> {
+        self.effects.iter().filter_map(|e| if let Effect::Notify(n) = e { Some(n.clone()) } else { None }).collect()
     }
 
     /// 30 checks, enough for a usual time
@@ -820,28 +824,125 @@ fn going_down_while_slow_closes_the_slow_alert() {
 }
 
 #[test]
-fn host_disk_alert_uses_hysteresis() {
+fn host_disk_alert_and_memory_notifications_use_hysteresis() {
     let mut sim = Sim::with(&[container("a", "gitea"), container("b", "discourse")]);
     sim.mem("a", 500);
     sim.mem("b", 2100);
+    sim.effects.clear();
+
     let host = |mem_available, mem_total, disk_pct| {
         Input::Host(Host { mem_available, mem_total, disk_pct, ..Default::default() })
     };
     sim.send(host(400, 4000, 89.9));
     assert!(!sim.world.snapshot(sim.now).disk_low);
+    assert!(sim.notices().is_empty());
 
     sim.send(host(399, 4000, 91.2));
     let snap = sim.world.snapshot(sim.now);
     assert!(snap.disk_low);
     assert_eq!(snap.headline, "low memory. discourse is using over half of the ram.");
+    assert_eq!(
+        sim.notices().iter().map(|n| (n.state, n.subject.clone())).collect::<Vec<_>>(),
+        [
+            (NoticeState::Alert, NoticeSubject::HostDisk { disk_pct: 91 }),
+            (
+                NoticeState::Alert,
+                NoticeSubject::HostMemory { available: 399, total: 4000, top_project: Some("discourse".into()) }
+            ),
+        ]
+    );
 
-    sim.send(host(600, 4000, 85.0));
+    // still inside hysteresis band, no duplicate alert or early recovery
+    sim.effects.clear();
+    sim.send(host(599, 4000, 85.0));
+    assert!(sim.world.snapshot(sim.now).disk_low);
+    assert!(sim.notices().is_empty());
+
+    // memory recovered, disk still low -> headline surfaces disk low
+    sim.send(host(600, 4000, 86.0));
     let snap = sim.world.snapshot(sim.now);
     assert!(snap.disk_low);
-    assert_eq!(snap.headline, "low disk space. 85% used.");
+    assert_eq!(snap.headline, "low disk space. 86% used.");
+    assert_eq!(sim.notices().len(), 1);
+    assert_eq!(sim.notices()[0].state, NoticeState::Recovered);
+    assert!(matches!(sim.notices()[0].subject, NoticeSubject::HostMemory { .. }));
 
+    // disk drops below clear threshold
+    sim.effects.clear();
     sim.send(host(2000, 4000, 84.9));
     let snap = sim.world.snapshot(sim.now);
     assert!(!snap.disk_low);
     assert_eq!(snap.headline, "no problems detected.");
+    assert_eq!(sim.notices().len(), 1);
+    assert_eq!(sim.notices()[0].state, NoticeState::Recovered);
+    assert_eq!(sim.notices()[0].subject, NoticeSubject::HostDisk { disk_pct: 85 });
+
+    // zero total memory never triggers
+    sim.effects.clear();
+    sim.send(host(0, 0, 10.0));
+    assert!(sim.notices().is_empty());
+}
+
+#[test]
+fn incident_notifications_dedup_restarts_and_skip_non_recoveries() {
+    let mut sim = Sim::with(&[container("a", "gitea")]);
+    sim.effects.clear();
+    for _ in 0..5 {
+        sim.event("a", Action::Start);
+        sim.wait(5 * SECOND);
+        sim.event("a", Action::Die { exit_code: 1 });
+        sim.wait(10 * SECOND);
+    }
+    let notices = sim.notices();
+    assert_eq!(notices.len(), 1, "restart loop notifies once: {notices:?}");
+    assert_eq!(notices[0].state, NoticeState::Alert);
+
+    // dismiss does not send recovery
+    sim.effects.clear();
+    sim.send(Input::Dismiss("gitea".into()));
+    assert!(sim.notices().is_empty());
+
+    // recovery fires after 60s steady running
+    sim.event("a", Action::Die { exit_code: 1 });
+    sim.effects.clear();
+    sim.event("a", Action::Start);
+    sim.wait(61 * SECOND);
+    let notices = sim.notices();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].state, NoticeState::Recovered);
+    assert!(matches!(notices[0].subject, NoticeSubject::Incident { kind: Kind::Crash, .. }));
+
+    // slow -> not answering does not emit a false slow recovery
+    let mut sim = Sim::with(&[gitea()]);
+    sim.learn("gitea", 90);
+    sim.effects.clear();
+    for _ in 0..3 {
+        sim.wait(30 * SECOND);
+        sim.check("gitea", Some(800), 200, false);
+    }
+    assert_eq!(sim.notices().len(), 1);
+    assert_eq!(sim.notices()[0].state, NoticeState::Alert);
+    sim.effects.clear();
+    sim.check("gitea", None, 0, false);
+    sim.check("gitea", None, 0, false);
+    assert_eq!(sim.notices().len(), 1);
+    assert_eq!(sim.notices()[0].state, NoticeState::Alert);
+    assert!(matches!(sim.notices()[0].subject, NoticeSubject::Incident { kind: Kind::NotAnswering, .. }));
+
+    sim.effects.clear();
+    sim.check("gitea", Some(90), 200, false);
+    assert_eq!(sim.notices().len(), 1);
+    assert_eq!(sim.notices()[0].state, NoticeState::Recovered);
+
+    // hidden project suppresses notices
+    let mut sim = Sim::with(&[container("a", "gitea")]);
+    sim.send(Input::Settings {
+        project: "gitea".into(),
+        settings: Settings { hidden: Some(true), ..Default::default() },
+    });
+    sim.effects.clear();
+    sim.event("a", Action::Die { exit_code: 1 });
+    sim.event("a", Action::Start);
+    sim.wait(61 * SECOND);
+    assert!(sim.notices().is_empty());
 }

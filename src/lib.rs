@@ -2,6 +2,7 @@ pub mod auth;
 pub mod config;
 pub mod docker;
 pub mod model;
+pub mod notify;
 pub mod project;
 pub mod readings;
 pub mod rules;

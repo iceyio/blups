@@ -78,6 +78,41 @@ export type Change = { name?: string | null; url?: string | null; color?: number
 export type Elsewhere = { key: string; name: string; hidden: boolean; gone: boolean }
 export type Session = 'setup' | 'login' | 'ok'
 
+export type NotifySecurity = 'starttls' | 'tls' | 'none'
+export type NotifyChannel = 'discord' | 'telegram' | 'email'
+export type NotificationConfig = {
+  recoveries: boolean
+  discord: { enabled: boolean; webhookUrl: string | null; hasWebhookUrl: boolean }
+  telegram: { enabled: boolean; botToken: string | null; hasBotToken: boolean; chatId: string }
+  email: {
+    enabled: boolean
+    host: string
+    port: number
+    security: NotifySecurity
+    username: string
+    password: string | null
+    hasPassword: boolean
+    from: string
+    to: string
+  }
+}
+export type NotificationUpdate = {
+  recoveries?: boolean
+  discord?: { enabled?: boolean; webhookUrl?: string | null }
+  telegram?: { enabled?: boolean; botToken?: string | null; chatId?: string }
+  email?: {
+    enabled?: boolean
+    host?: string
+    port?: number
+    security?: NotifySecurity
+    username?: string
+    password?: string | null
+    from?: string
+    to?: string
+  }
+}
+export type NotifyTestResult = { channel: NotifyChannel; ok: boolean; error: string | null }
+
 // `status` 0 = no response
 export class Failed extends Error {
   constructor(
@@ -126,4 +161,8 @@ export const api = {
   change: (key: string, change: Change) => request<{ check: Check | null }>('PATCH', projectPath(key), change),
   dismiss: (key: string) => request<void>('POST', `${projectPath(key)}/dismiss`),
   elsewhere: () => request<Elsewhere[]>('GET', '/elsewhere'),
+  notifications: () => request<NotificationConfig>('GET', '/notifications'),
+  saveNotifications: (update: NotificationUpdate) => request<NotificationConfig>('PATCH', '/notifications', update),
+  testNotifications: (channel?: NotifyChannel) =>
+    request<{ results: NotifyTestResult[] }>('POST', '/notifications/test', channel ? { channel } : {}),
 }

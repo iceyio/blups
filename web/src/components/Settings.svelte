@@ -2,6 +2,7 @@
   import { api } from '../lib/api'
   import { type Name, theme, THEMES } from '../lib/theme.svelte'
   import Dialog from './Dialog.svelte'
+  import Notifications from './Notifications.svelte'
 
   let { onclose }: { onclose: () => void } = $props()
 
@@ -46,6 +47,7 @@
       {/each}
     </div>
   </fieldset>
+  <Notifications />
   <form class="mt-7 grid gap-4" onsubmit={change}>
     <!-- password managers want a username -->
     <input type="text" autocomplete="username" value="blups" hidden readonly />

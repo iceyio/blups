@@ -299,6 +299,23 @@ impl Store {
         Ok(())
     }
 
+    pub fn set_secrets(&self, pairs: &[(&str, Option<&str>)]) -> Result<()> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        {
+            let mut put = tx.prepare_cached("INSERT OR REPLACE INTO secrets (name, value) VALUES (?, ?)")?;
+            let mut del = tx.prepare_cached("DELETE FROM secrets WHERE name = ?")?;
+            for (name, value) in pairs {
+                match value {
+                    Some(value) => put.execute([*name, *value])?,
+                    None => del.execute([*name])?,
+                };
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn add_session(&self, hash: &[u8], now: Ms) -> Result<()> {
         self.db().execute("INSERT OR IGNORE INTO sessions (hash, created) VALUES (?, ?)", params![hash, now])?;
         Ok(())

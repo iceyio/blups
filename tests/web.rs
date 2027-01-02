@@ -148,6 +148,9 @@ async fn everything_needs_a_session() {
         (Method::PATCH, project.clone()),
         (Method::POST, format!("{project}/dismiss")),
         (Method::GET, "/api/elsewhere".into()),
+        (Method::GET, "/api/notifications".into()),
+        (Method::PATCH, "/api/notifications".into()),
+        (Method::POST, "/api/notifications/test".into()),
         (Method::GET, "/api/nothing-here".into()),
     ] {
         let answer = site.ask(method, &path).send().await.unwrap();
@@ -518,4 +521,119 @@ async fn unanswered_ping_closes_live_socket() {
         }
     };
     assert!(closed, "live socket without pong should close after two pulses");
+}
+
+#[tokio::test]
+async fn notifications_mask_secrets_and_deliver_tests() {
+    use axum::Router;
+    use axum::http::StatusCode;
+    use axum::routing::post;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let site = site().await;
+
+    let discord_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen_discord = discord_hits.clone();
+    let app = Router::new().route(
+        "/hook/{secret}",
+        post(move || {
+            seen_discord.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            async { StatusCode::NO_CONTENT }
+        }),
+    );
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hook_url = format!("http://{}/hook/super-secret-hook", http_listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(http_listener, app).await });
+
+    let smtp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let smtp_port = smtp_listener.local_addr().unwrap().port();
+    let smtp_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen_smtp = smtp_hits.clone();
+    tokio::spawn(async move {
+        if let Ok((tcp, _)) = smtp_listener.accept().await {
+            let mut stream = BufReader::new(tcp);
+            let _ = stream.get_mut().write_all(b"220 mock\r\n").await;
+            let mut in_data = false;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    break;
+                }
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                if in_data {
+                    if trimmed == "." {
+                        in_data = false;
+                        seen_smtp.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let _ = stream.get_mut().write_all(b"250 ok\r\n").await;
+                    }
+                    continue;
+                }
+                let upper = trimmed.to_ascii_uppercase();
+                let reply: &[u8] = if upper.starts_with("EHLO") {
+                    b"250 localhost\r\n"
+                } else if upper.starts_with("MAIL FROM") || upper.starts_with("RCPT TO") {
+                    b"250 ok\r\n"
+                } else if upper == "DATA" {
+                    in_data = true;
+                    b"354 go\r\n"
+                } else {
+                    b"221 bye\r\n"
+                };
+                let _ = stream.get_mut().write_all(reply).await;
+                if upper == "QUIT" {
+                    break;
+                }
+            }
+        }
+    });
+
+    // no channel enabled yet
+    assert_eq!(site.post("/api/notifications/test", json!({})).await.status(), 400);
+
+    let patch = async |body: Value| {
+        let answer = site.ask(Method::PATCH, "/api/notifications").json(&body).send().await.unwrap();
+        (answer.status().as_u16(), answer.json::<Value>().await.unwrap())
+    };
+    let (status, saved) = patch(json!({
+        "discord": { "enabled": true, "webhookUrl": hook_url },
+        "email": {
+            "enabled": true,
+            "host": "127.0.0.1",
+            "port": smtp_port,
+            "security": "none",
+            "from": "blups@example.com",
+            "to": "ops@example.com"
+        }
+    }))
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(saved["discord"]["hasWebhookUrl"], true);
+    assert!(!saved.to_string().contains("super-secret-hook"));
+
+    let got = site.get("/api/notifications").await.text().await.unwrap();
+    assert!(!got.contains("super-secret-hook"));
+
+    // partial update preserves webhook secret
+    let (status, _) = patch(json!({ "recoveries": false })).await;
+    assert_eq!(status, 200);
+    assert_eq!(site.store.secret("notify.discord.webhook_url").unwrap().as_deref(), Some(hook_url.as_str()));
+
+    let res = site.post("/api/notifications/test", json!({})).await;
+    assert_eq!(res.status(), 200);
+    let body = res.json::<Value>().await.unwrap();
+    assert_eq!(body["results"].as_array().unwrap().len(), 2);
+    assert!(body["results"].as_array().unwrap().iter().all(|r| r["ok"] == true));
+    assert_eq!(discord_hits.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(smtp_hits.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+    // bad update rejected
+    assert_eq!(patch(json!({ "discord": { "webhookUrl": "javascript:bad" } })).await.0, 400);
+
+    // clearing secret removes it from store
+    let (status, cleared) = patch(json!({ "discord": { "enabled": false, "webhookUrl": null } })).await;
+    assert_eq!(status, 200);
+    assert_eq!(cleared["discord"]["hasWebhookUrl"], false);
+    assert_eq!(site.store.secret("notify.discord.webhook_url").unwrap(), None);
 }

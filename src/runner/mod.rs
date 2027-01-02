@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use reqwest::Client;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{Notify, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{MissedTickBehavior, interval};
@@ -18,12 +18,13 @@ pub use self::logs::{Following, Logs, Unreadable};
 use crate::config::Config;
 use crate::docker::{Container, Docker};
 use crate::model::{Check, Kind, Settings};
+use crate::notify::{self, Channel, TestResult};
 use crate::now;
 use crate::project::group_key;
 use crate::speed::{check, client};
 use crate::store::{Store, StoreError};
 use crate::tails::Tail;
-use crate::world::{Effect, Input, KnownProject, Snapshot, World};
+use crate::world::{Effect, Input, KnownProject, Notice, Snapshot, World};
 
 type Containers = Arc<HashMap<String, Container>>;
 
@@ -40,6 +41,7 @@ struct Shared {
     config: Config,
     messages: UnboundedSender<Message>,
     db: UnboundedSender<DbWork>,
+    notify: mpsc::Sender<Notice>,
     listed: watch::Sender<Containers>,
     watchers: watch::Sender<usize>,
     relist: Notify,
@@ -75,6 +77,7 @@ pub async fn start(config: Config, docker: Docker, store: Store) -> Handle {
     let last_id = store.last_incident().unwrap_or(0);
     let (messages, inbox) = unbounded_channel();
     let (db, db_queue) = unbounded_channel();
+    let (notify, notify_queue) = mpsc::channel(64);
     let shared = Arc::new(Shared {
         docker,
         store,
@@ -82,6 +85,7 @@ pub async fn start(config: Config, docker: Docker, store: Store) -> Handle {
         config,
         messages,
         db,
+        notify,
         listed: watch::Sender::default(),
         watchers: watch::Sender::default(),
         relist: Notify::new(),
@@ -91,6 +95,7 @@ pub async fn start(config: Config, docker: Docker, store: Store) -> Handle {
     let (publish, snapshots) = watch::channel(Arc::new(world.snapshot(now())));
     tokio::spawn(run_world(shared.clone(), world, inbox, publish));
     tokio::spawn(db::run(shared.clone(), db_queue));
+    tokio::spawn(run_notify(shared.clone(), notify_queue));
     tokio::spawn(inputs::run_events(shared.clone()));
     tokio::spawn(inputs::run_readings(shared.clone(), snapshots.clone()));
     tokio::spawn(inputs::run_checks(shared.clone(), snapshots.clone()));
@@ -108,6 +113,24 @@ impl Shared {
 
     fn containers_of(&self, project: &str) -> Vec<Container> {
         self.listed.borrow().values().filter(|c| group_key(c) == project).cloned().collect()
+    }
+}
+
+async fn run_notify(shared: Arc<Shared>, mut queue: mpsc::Receiver<Notice>) {
+    while let Some(notice) = queue.recv().await {
+        let store = shared.store.clone();
+        let config = match tokio::task::spawn_blocking(move || notify::load(&store)).await {
+            Ok(Ok(config)) => config,
+            Ok(Err(error)) => {
+                eprintln!("blups: can't load notification settings: {error}");
+                continue;
+            }
+            Err(error) => {
+                eprintln!("blups: notify task failed: {error}");
+                continue;
+            }
+        };
+        notify::deliver(&shared.client, &config, &notice).await;
     }
 }
 
@@ -174,6 +197,9 @@ async fn run_world(
                 Effect::End { id, at } => shared.queue(DbWork::EndIncident { id, at }),
                 Effect::WriteMinute { project, minute } => shared.queue(DbWork::AddMinute { project, minute }),
                 Effect::ForgetSpeed(project) => shared.queue(DbWork::ForgetSpeed(project)),
+                Effect::Notify(notice) => {
+                    _ = shared.notify.try_send(notice);
+                }
             }
         }
         if !quiet {
@@ -211,6 +237,14 @@ impl Handle {
 
     pub async fn dismiss(&self, project: &str) {
         self.shared.send(Input::Dismiss(project.to_string()));
+    }
+
+    pub async fn test_notifications(
+        &self,
+        channel: Option<Channel>,
+    ) -> Result<Result<Vec<TestResult>, &'static str>, StoreError> {
+        let config = self.with_store(notify::load).await?;
+        Ok(notify::send_test(&self.shared.client, &config, channel).await)
     }
 
     pub async fn with_store<T: Send + 'static>(

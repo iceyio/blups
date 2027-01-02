@@ -22,6 +22,7 @@ use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep};
 use crate::auth::{Auth, Refused};
 use crate::docker::{DockerError, LogLine};
 use crate::model::{Incident, Minute};
+use crate::notify::{self, Channel, NotifyUpdate};
 use crate::runner::{Elsewhere, Handle, Logs};
 use crate::speed::valid_url;
 use crate::store::{COLORS, SESSION_LIFE, StoreError};
@@ -104,6 +105,8 @@ pub fn router(handle: Handle, auth: Arc<Auth>) -> Router {
         .route("/incidents/{id}", get(incident))
         .route("/incidents/{id}/read", post(read_incident))
         .route("/elsewhere", get(elsewhere))
+        .route("/notifications", get(notifications).patch(save_notifications))
+        .route("/notifications/test", post(test_notifications))
         .fallback(async || Failure(StatusCode::NOT_FOUND, "there is nothing here."))
         .layer(from_fn_with_state(app.clone(), only_with_session));
     let api = Router::new()
@@ -456,6 +459,34 @@ async fn dismiss(State(app): Shared, Path(key): Path<String>) -> StatusCode {
 
 async fn elsewhere(State(app): Shared) -> Json<Vec<Elsewhere>> {
     Json(app.handle.elsewhere().await)
+}
+
+async fn notifications(State(app): Shared) -> Answer<Json<notify::PublicConfig>> {
+    let config = app.handle.with_store(notify::load).await?;
+    Ok(Json(config.public()))
+}
+
+async fn save_notifications(
+    State(app): Shared,
+    Json(update): Json<NotifyUpdate>,
+) -> Answer<Json<notify::PublicConfig>> {
+    match app.handle.with_store(move |store| notify::save(store, update)).await? {
+        Ok(public) => Ok(Json(public)),
+        Err(why) => Err(Failure(StatusCode::BAD_REQUEST, why)),
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct TestRequest {
+    channel: Option<Channel>,
+}
+
+async fn test_notifications(State(app): Shared, body: Option<Json<TestRequest>>) -> Answer<Response> {
+    let channel = body.and_then(|Json(req)| req.channel);
+    match app.handle.test_notifications(channel).await? {
+        Ok(results) => Ok(Json(json!({"results": results})).into_response()),
+        Err(why) => Err(Failure(StatusCode::BAD_REQUEST, why)),
+    }
 }
 
 #[derive(Embed)]
