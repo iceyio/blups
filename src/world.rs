@@ -8,7 +8,9 @@ use crate::docker::{Action, Container, DockerEvent, Health, RunState};
 use crate::model::{Check, Incident, Kind, Minute, Settings, Usual};
 use crate::project::{LabelSettings, group_key, is_one_off, label_settings};
 use crate::readings::{Host, Reading, cpu_pct};
-use crate::rules::{Ending, Face, Named, Problem, SpeedState, ending, face, headline, is_slow, median, ram_jump};
+use crate::rules::{
+    Ending, Face, Named, Problem, SpeedState, ending, face, headline, is_slow, low_disk, median, ram_jump,
+};
 
 const SECOND: Ms = 1000;
 const MINUTE: Ms = 60 * SECOND;
@@ -88,6 +90,7 @@ pub struct Snapshot {
     pub at: Ms,
     pub docker_ok: bool,
     pub mem_known: bool,
+    pub disk_low: bool,
     pub headline: String,
     pub host: Host,
     pub system_mem: u64,
@@ -162,6 +165,7 @@ pub struct World {
     /// ignore deaths from before this, we weren't connected
     up_at: Ms,
     host: Host,
+    disk_low: bool,
     containers: BTreeMap<String, Live>,
     projects: BTreeMap<String, Project>,
     /// events for containers we haven't listed yet
@@ -290,7 +294,10 @@ impl World {
                     live.reading = Some(reading);
                 }
             }
-            Input::Host(host) => self.host = host,
+            Input::Host(host) => {
+                self.host = host;
+                self.disk_low = low_disk(host.disk_pct, self.disk_low);
+            }
             Input::Checked { project, url, result } => self.checked(&project, url, result, &mut out),
             Input::DockerUp(false) => {
                 if self.frozen.is_none() {
@@ -642,7 +649,8 @@ impl World {
             at: now,
             docker_ok: true,
             mem_known: readings.peek().is_none() || readings.any(|r| r.mem.is_some()),
-            headline: headline(&named, &self.host, now),
+            disk_low: self.disk_low,
+            headline: headline(&named, &self.host, self.disk_low, now),
             host: self.host,
             system_mem: used.saturating_sub(projects.iter().map(|p| p.mem).sum()),
             projects,

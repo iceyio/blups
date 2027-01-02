@@ -244,6 +244,16 @@ test('no memory numbers', async () => {
   expect([...drawn.texts(), document.body.textContent].join()).not.toMatch(/(^|\D)0 MB/)
 })
 
+test('low disk space notice', async () => {
+  await inside([project('gitea', 5e8)], {
+    diskLow: true,
+    headline: 'low disk space. 92% used.',
+    host: { memTotal: 4e9, memAvailable: 2e9, cpuPct: 12, diskPct: 92, booted: null },
+  })
+  expect(screen.getByText('disk 92%').className).toContain('text-bad')
+  expect(screen.getByText('low disk space. 92% used.', { selector: 'p.text-bad' })).toBeTruthy()
+})
+
 const SLOW = project('gitea', 5e8, { problems: [{ kind: 'slow' }], face: 'sleepy' })
 const slowAlert = { id: 7, project: 'gitea', kind: 'slow', start: 1, end: null, count: 1, container: null, exitCode: null, oom: false, read: false }
 

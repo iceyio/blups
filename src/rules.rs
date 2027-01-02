@@ -131,11 +131,23 @@ pub struct Named<'a> {
     pub fell_at: Option<Ms>,
 }
 
-pub fn headline(projects: &[Named], host: &Host, now: Ms) -> String {
+pub const LOW_DISK_PCT: f32 = 90.0;
+const LOW_DISK_CLEAR_PCT: f32 = 85.0;
+
+pub fn low_disk(disk_pct: f32, active: bool) -> bool {
+    disk_pct >= if active { LOW_DISK_CLEAR_PCT } else { LOW_DISK_PCT }
+}
+
+pub fn headline(projects: &[Named], host: &Host, disk_low: bool, now: Ms) -> String {
+    let disk_msg = || format!("low disk space. {}% used.", host.disk_pct.round().clamp(0.0, 100.0) as u32);
     if projects.is_empty() {
-        return "no containers found.".into();
+        return if disk_low { disk_msg() } else { "no containers found.".into() };
     }
-    let Some(top) = projects.iter().filter_map(|p| p.problems.iter().min()).min() else {
+    let top = projects.iter().filter_map(|p| p.problems.iter().min()).min();
+    if disk_low && !matches!(top, Some(Problem::FellOver { .. } | Problem::NotAnswering | Problem::MachineTight)) {
+        return disk_msg();
+    }
+    let Some(top) = top else {
         return "no problems detected.".into();
     };
     let same =
@@ -342,7 +354,7 @@ mod tests {
     fn says(projects: &[(&str, &[Problem], u64)]) -> String {
         let named: Vec<_> =
             projects.iter().map(|(name, problems, mem)| Named { name, problems, mem: *mem, fell_at: None }).collect();
-        headline(&named, &Host { mem_total: 1000, ..Default::default() }, 0)
+        headline(&named, &Host { mem_total: 1000, ..Default::default() }, false, 0)
     }
 
     #[test]
@@ -378,7 +390,7 @@ mod tests {
             (72 * 3600, "discord-bot crashed 3 days ago."),
         ] {
             let bot = Named { name: "discord-bot", problems: &[fell()], mem: 0, fell_at: Some(now - seconds * 1000) };
-            assert_eq!(headline(&[bot], &Host::default(), now), expected);
+            assert_eq!(headline(&[bot], &Host::default(), false, now), expected);
         }
     }
 
@@ -408,7 +420,31 @@ mod tests {
     fn the_most_recent_crash_is_named() {
         let problems = [fell()];
         let named = |name, mem, fell_at| Named { name, problems: &problems, mem, fell_at: Some(fell_at) };
-        let text = headline(&[named("old", 900, 1), named("new", 1, 2)], &Host::default(), 10);
+        let text = headline(&[named("old", 900, 1), named("new", 1, 2)], &Host::default(), false, 10);
         assert_eq!(text, "new and 1 other crashed.");
+    }
+
+    #[test]
+    fn host_disk_hysteresis() {
+        assert!(!low_disk(89.9, false));
+        assert!(low_disk(90.0, false));
+        assert!(low_disk(85.0, true));
+        assert!(!low_disk(84.9, true));
+    }
+
+    #[test]
+    fn headline_for_low_disk() {
+        use Problem::*;
+        let host = Host { mem_total: 1000, disk_pct: 91.6, ..Default::default() };
+        assert_eq!(headline(&[], &host, true, 0), "low disk space. 92% used.");
+        let named = |problems: &'static [Problem]| Named { name: "gitea", problems, mem: 100, fell_at: None };
+        assert_eq!(headline(&[named(&[])], &host, true, 0), "low disk space. 92% used.");
+        assert_eq!(headline(&[named(&[Slow])], &host, true, 0), "low disk space. 92% used.");
+        assert_eq!(headline(&[named(&[RamJump])], &host, true, 0), "low disk space. 92% used.");
+        assert_eq!(headline(&[named(&[NotAnswering])], &host, true, 0), "gitea is not responding.");
+        assert_eq!(headline(&[named(&[MachineTight])], &host, true, 0), "low memory. gitea is using the most ram.");
+        let crash = [fell()];
+        let crashed = Named { name: "gitea", problems: &crash, mem: 100, fell_at: Some(0) };
+        assert_eq!(headline(&[crashed], &host, true, 0), "gitea crashed just now.");
     }
 }

@@ -156,7 +156,7 @@
       class="mx-auto grid max-w-400 grid-cols-[minmax(0,1fr)] gap-x-14 gap-y-5 px-4 py-4.5 wide:h-dvh wide:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)] wide:grid-rows-[auto_minmax(0,1fr)] wide:gap-y-0 wide:px-11 wide:pt-6.5 wide:pb-7.5"
     >
       <div class="wide:col-start-2">
-        <Headline text={snapshot.headline} host={snapshot.host} now={snapshot.at} onsettings={() => (settings = true)} onlogout={leave} />
+        <Headline text={snapshot.headline} host={snapshot.host} now={snapshot.at} diskLow={snapshot.diskLow} onsettings={() => (settings = true)} onlogout={leave} />
         {#if !snapshot.dockerOk}
           <p class="mb-3">can't reach docker. is it running, and may blups use its socket? it keeps trying.</p>
         {:else if !snapshot.memKnown}
@@ -164,6 +164,9 @@
             docker has no memory numbers, because memory accounting is off on this machine.
             <a class="link" href="https://docs.docker.com/engine/containers/runmetrics/" target="_blank" rel="noreferrer">how to turn it on</a>
           </p>
+        {/if}
+        {#if snapshot.diskLow}
+          <p class="mb-3 font-semibold text-bad">low disk space. {Math.round(snapshot.host.diskPct)}% used.</p>
         {/if}
       </div>
       <div class="grid h-117.5 wide:col-start-1 wide:row-span-2 wide:row-start-1 wide:h-auto">

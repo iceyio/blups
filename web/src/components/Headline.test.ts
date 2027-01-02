@@ -24,3 +24,8 @@ test('the numbers of the machine', () => {
   const { container } = render(Headline, { text: '', host, ...menu })
   expect(container.textContent).toContain('ram 2.7 of 4 GB, cpu 34%, disk 61%, up 12 days')
 })
+
+test('low disk highlights the disk percentage', () => {
+  render(Headline, { text: 'low disk space. 92% used.', host: { ...host, diskPct: 92 }, diskLow: true, ...menu })
+  expect(screen.getByText('disk 92%').className).toContain('text-bad')
+})

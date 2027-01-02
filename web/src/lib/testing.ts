@@ -46,6 +46,7 @@ export const snapshot = (projects: ProjectNow[], more: Partial<Snapshot> = {}): 
   at: 1,
   dockerOk: true,
   memKnown: true,
+  diskLow: false,
   headline: "no problems detected.",
   host: { memTotal: 4e9, memAvailable: 2e9, cpuPct: 12, diskPct: 61, booted: null },
   systemMem: 340e6,

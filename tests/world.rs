@@ -818,3 +818,30 @@ fn going_down_while_slow_closes_the_slow_alert() {
     sim.check("gitea", Some(90), 200, false);
     assert_eq!((sim.project("gitea").speed.state, sim.project("gitea").problems), (SpeedState::Fine, vec![]));
 }
+
+#[test]
+fn host_disk_alert_uses_hysteresis() {
+    let mut sim = Sim::with(&[container("a", "gitea"), container("b", "discourse")]);
+    sim.mem("a", 500);
+    sim.mem("b", 2100);
+    let host = |mem_available, mem_total, disk_pct| {
+        Input::Host(Host { mem_available, mem_total, disk_pct, ..Default::default() })
+    };
+    sim.send(host(400, 4000, 89.9));
+    assert!(!sim.world.snapshot(sim.now).disk_low);
+
+    sim.send(host(399, 4000, 91.2));
+    let snap = sim.world.snapshot(sim.now);
+    assert!(snap.disk_low);
+    assert_eq!(snap.headline, "low memory. discourse is using over half of the ram.");
+
+    sim.send(host(600, 4000, 85.0));
+    let snap = sim.world.snapshot(sim.now);
+    assert!(snap.disk_low);
+    assert_eq!(snap.headline, "low disk space. 85% used.");
+
+    sim.send(host(2000, 4000, 84.9));
+    let snap = sim.world.snapshot(sim.now);
+    assert!(!snap.disk_low);
+    assert_eq!(snap.headline, "no problems detected.");
+}

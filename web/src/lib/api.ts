@@ -46,6 +46,7 @@ export type Snapshot = {
   at: number
   dockerOk: boolean
   memKnown: boolean
+  diskLow: boolean
   headline: string
   host: Host
   systemMem: number
