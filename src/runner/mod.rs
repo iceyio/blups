@@ -41,7 +41,8 @@ struct Shared {
     config: Config,
     messages: UnboundedSender<Message>,
     db: UnboundedSender<DbWork>,
-    notify: mpsc::Sender<Notice>,
+    /// one per channel
+    notify: Vec<mpsc::Sender<Notice>>,
     listed: watch::Sender<Containers>,
     watchers: watch::Sender<usize>,
     relist: Notify,
@@ -77,7 +78,7 @@ pub async fn start(config: Config, docker: Docker, store: Store) -> Handle {
     let last_id = store.last_incident().unwrap_or(0);
     let (messages, inbox) = unbounded_channel();
     let (db, db_queue) = unbounded_channel();
-    let (notify, notify_queue) = mpsc::channel(64);
+    let (notify, notify_queues): (Vec<_>, Vec<_>) = Channel::ALL.map(|_| mpsc::channel(64)).into_iter().unzip();
     let shared = Arc::new(Shared {
         docker,
         store,
@@ -95,7 +96,9 @@ pub async fn start(config: Config, docker: Docker, store: Store) -> Handle {
     let (publish, snapshots) = watch::channel(Arc::new(world.snapshot(now())));
     tokio::spawn(run_world(shared.clone(), world, inbox, publish));
     tokio::spawn(db::run(shared.clone(), db_queue));
-    tokio::spawn(run_notify(shared.clone(), notify_queue));
+    for (channel, queue) in Channel::ALL.into_iter().zip(notify_queues) {
+        tokio::spawn(run_notify(shared.clone(), channel, queue));
+    }
     tokio::spawn(inputs::run_events(shared.clone()));
     tokio::spawn(inputs::run_readings(shared.clone(), snapshots.clone()));
     tokio::spawn(inputs::run_checks(shared.clone(), snapshots.clone()));
@@ -116,7 +119,7 @@ impl Shared {
     }
 }
 
-async fn run_notify(shared: Arc<Shared>, mut queue: mpsc::Receiver<Notice>) {
+async fn run_notify(shared: Arc<Shared>, channel: Channel, mut queue: mpsc::Receiver<Notice>) {
     while let Some(notice) = queue.recv().await {
         let store = shared.store.clone();
         let config = match tokio::task::spawn_blocking(move || notify::load(&store)).await {
@@ -130,7 +133,7 @@ async fn run_notify(shared: Arc<Shared>, mut queue: mpsc::Receiver<Notice>) {
                 continue;
             }
         };
-        notify::deliver(&shared.client, &config, &notice).await;
+        notify::deliver(&shared.client, &config, channel, &notice).await;
     }
 }
 
@@ -198,7 +201,11 @@ async fn run_world(
                 Effect::WriteMinute { project, minute } => shared.queue(DbWork::AddMinute { project, minute }),
                 Effect::ForgetSpeed(project) => shared.queue(DbWork::ForgetSpeed(project)),
                 Effect::Notify(notice) => {
-                    _ = shared.notify.try_send(notice);
+                    for (channel, queue) in Channel::ALL.into_iter().zip(&shared.notify) {
+                        if queue.try_send(notice.clone()).is_err() {
+                            eprintln!("blups: notify {}: too many waiting, one alert dropped.", channel.name());
+                        }
+                    }
                 }
             }
         }
@@ -212,11 +219,6 @@ impl Handle {
     pub fn watching(&self) -> Watching {
         self.shared.watchers.send_modify(|count| *count += 1);
         Watching(self.shared.clone())
-    }
-
-    /// a new url gets checked right away
-    pub async fn set(&self, project: &str, settings: Settings) -> Result<Option<Check>, StoreError> {
-        self.update(project, move |s| *s = settings).await
     }
 
     /// atomically updates stored settings; a new url gets checked right away
@@ -239,12 +241,9 @@ impl Handle {
         self.shared.send(Input::Dismiss(project.to_string()));
     }
 
-    pub async fn test_notifications(
-        &self,
-        channel: Option<Channel>,
-    ) -> Result<Result<Vec<TestResult>, &'static str>, StoreError> {
+    pub async fn test_notifications(&self) -> Result<Result<Vec<TestResult>, &'static str>, StoreError> {
         let config = self.with_store(notify::load).await?;
-        Ok(notify::send_test(&self.shared.client, &config, channel).await)
+        Ok(notify::send_test(&self.shared.client, &config).await)
     }
 
     pub async fn with_store<T: Send + 'static>(

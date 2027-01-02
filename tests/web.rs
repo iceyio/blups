@@ -637,3 +637,84 @@ async fn notifications_mask_secrets_and_deliver_tests() {
     assert_eq!(cleared["discord"]["hasWebhookUrl"], false);
     assert_eq!(site.store.secret("notify.discord.webhook_url").unwrap(), None);
 }
+
+/// every second request gets a 429
+async fn webhook() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    let accepted: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let (seen, asked) = (accepted.clone(), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+    let hook = async move |body: String| {
+        if asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 2 == 1 {
+            return (StatusCode::TOO_MANY_REQUESTS, [("Retry-After", "0.1")]).into_response();
+        }
+        seen.lock().unwrap().push(body);
+        StatusCode::NO_CONTENT.into_response()
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/hook", listener.local_addr().unwrap());
+    let app = axum::Router::new().route("/hook", axum::routing::post(hook));
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    (url, accepted)
+}
+
+impl Site {
+    async fn notify(&self, config: Value) {
+        let answer = self.ask(Method::PATCH, "/api/notifications").json(&config).send().await.unwrap();
+        assert_eq!(answer.status(), 200);
+    }
+
+    async fn crash(&self, names: &[&str]) {
+        let containers: Vec<_> = names.iter().map(|name| FakeContainer::new(name, "web")).collect();
+        let ids: Vec<_> = containers.iter().map(|c| c.id.clone()).collect();
+        containers.into_iter().for_each(|c| self.fake.run(c));
+        let all = |s: &Snapshot| names.iter().all(|name| s.projects.iter().any(|p| p.key == *name));
+        self.snapshots.clone().wait_for(|s| all(s)).await.unwrap();
+        ids.iter().for_each(|id| self.fake.die(id, 1));
+    }
+}
+
+async fn each_arrives_once(names: &[&str], accepted: &std::sync::Mutex<Vec<String>>) {
+    let all = async {
+        while accepted.lock().unwrap().len() < names.len() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let arrived = tokio::time::timeout(Duration::from_secs(8), all).await;
+    let accepted = accepted.lock().unwrap();
+    assert!(arrived.is_ok(), "{accepted:?}");
+    for name in names {
+        let text = format!("{name}: web exited with code 1.");
+        assert_eq!(accepted.iter().filter(|body| body.contains(&text)).count(), 1, "{name}: {accepted:?}");
+    }
+}
+
+#[tokio::test]
+async fn crashes_reach_a_webhook_that_limits_requests() {
+    let site = site().await;
+    let (url, accepted) = webhook().await;
+    site.notify(json!({"discord": {"enabled": true, "webhookUrl": url}})).await;
+    let names = ["discourse", "jellyfin", "gitea", "discord-bot"];
+    site.crash(&names).await;
+    each_arrives_once(&names, &accepted).await;
+}
+
+#[tokio::test]
+async fn a_dead_mail_server_does_not_hold_up_discord() {
+    let site = site().await;
+    let (url, accepted) = webhook().await;
+    // never answers
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    site.notify(json!({
+        "discord": {"enabled": true, "webhookUrl": url},
+        "email": {
+            "enabled": true, "host": "127.0.0.1", "port": silent.local_addr().unwrap().port(), "security": "none",
+            "from": "blups@example.com", "to": "ops@example.com"
+        }
+    }))
+    .await;
+    let names = ["jellyfin", "gitea"];
+    site.crash(&names).await;
+    each_arrives_once(&names, &accepted).await;
+}

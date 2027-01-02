@@ -48,6 +48,9 @@
     to = cfg.email.to
   }
 
+  // needs the password again
+  const moved = $derived(!!saved && (host.trim() !== saved.email.host || port !== saved.email.port || security !== saved.email.security))
+
   function dirty(): boolean {
     if (!saved) return false
     return (
@@ -250,7 +253,7 @@
               class="field placeholder:text-soft"
               type="password"
               autocomplete="off"
-              placeholder={saved.email.hasPassword && !clearPassword ? 'saved' : ''}
+              placeholder={saved.email.hasPassword && !clearPassword ? (moved ? 'enter it again' : 'saved') : ''}
               bind:value={password}
               oninput={() => (clearPassword = false)}
             />

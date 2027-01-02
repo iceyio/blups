@@ -183,11 +183,6 @@ impl Store {
         Ok(found.unwrap_or_default())
     }
 
-    pub fn set_settings(&self, project: &str, s: &Settings) -> Result<()> {
-        self.update_settings(project, |old| *old = s.clone())?;
-        Ok(())
-    }
-
     /// read-modify-write inside one transaction; returns `(old, new, palette)`
     pub fn update_settings(&self, project: &str, edit: impl FnOnce(&mut Settings)) -> Result<(Settings, Settings, u8)> {
         let mut db = self.db();
@@ -642,7 +637,7 @@ mod tests {
         let (_dir, store) = open();
         assert_eq!(store.settings("gitea").unwrap(), Settings::default());
         let own = Settings { name: Some("Gitea".into()), url: None, color: Some(3), hidden: Some(true) };
-        store.set_settings("gitea", &own).unwrap();
+        store.update_settings("gitea", |s| *s = own.clone()).unwrap();
         assert_eq!(store.settings("gitea").unwrap(), own);
         assert_eq!(store.hidden().unwrap(), ["gitea"]);
         // settings survive the project, empty rows don't
@@ -808,7 +803,7 @@ mod tests {
         let (_dir, store) = open();
         let first =
             Settings { name: Some("Gitea".into()), url: Some("http://gitea".into()), color: Some(2), hidden: None };
-        store.set_settings("gitea", &first).unwrap();
+        store.update_settings("gitea", |s| *s = first.clone()).unwrap();
         let (old, new, palette) = store
             .update_settings("gitea", |s| {
                 s.hidden = Some(true);

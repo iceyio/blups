@@ -135,7 +135,6 @@ mod tests {
         let data = dir.path().join("data");
         let (messages, inbox) = mpsc::unbounded_channel();
         let (db, _) = mpsc::unbounded_channel();
-        let (notify, _) = mpsc::channel(4);
         let shared = Arc::new(Shared {
             docker: Docker::new(Endpoint::Unix(dir.path().join("docker.sock"))),
             store: Store::open(&data).unwrap(),
@@ -148,7 +147,7 @@ mod tests {
             },
             messages,
             db,
-            notify,
+            notify: vec![],
             listed: watch::Sender::default(),
             watchers: watch::Sender::default(),
             relist: Default::default(),
@@ -214,7 +213,6 @@ mod tests {
 
         let (messages, _inbox) = mpsc::unbounded_channel();
         let (db, queue) = mpsc::unbounded_channel();
-        let (notify, _) = mpsc::channel(4);
         let shared = Arc::new(Shared {
             docker: Docker::new(Endpoint::Unix(dir.path().join("docker.sock"))),
             store: Store::open(&data).unwrap(),
@@ -227,7 +225,7 @@ mod tests {
             },
             messages,
             db,
-            notify,
+            notify: vec![],
             listed: watch::Sender::default(),
             watchers: watch::Sender::default(),
             relist: Default::default(),

@@ -1,6 +1,10 @@
 pub mod smtp;
 
-use reqwest::Client;
+use std::time::Duration;
+
+use futures_util::future::join_all;
+use reqwest::header::RETRY_AFTER;
+use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use self::smtp::{Security, SmtpConfig};
@@ -9,8 +13,10 @@ use crate::speed::valid_url;
 use crate::store::{Store, StoreError};
 use crate::world::{Notice, NoticeState, NoticeSubject};
 
-pub const MASK: &str = "••••••••";
 const TELEGRAM_API: &str = "https://api.telegram.org";
+/// used if the server doesn't say
+const RETRY_WAITS: [Duration; 3] = [Duration::from_secs(2), Duration::from_secs(10), Duration::from_secs(60)];
+const LONGEST_WAIT: Duration = Duration::from_secs(60);
 
 const K_RECOVERIES: &str = "notify.recoveries";
 const K_DISCORD_ENABLED: &str = "notify.discord.enabled";
@@ -27,12 +33,45 @@ const K_EMAIL_PASS: &str = "notify.email.password";
 const K_EMAIL_FROM: &str = "notify.email.from";
 const K_EMAIL_TO: &str = "notify.email.to";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Channel {
     Discord,
     Telegram,
     Email,
+}
+
+impl Channel {
+    pub const ALL: [Self; 3] = [Self::Discord, Self::Telegram, Self::Email];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Discord => "discord",
+            Self::Telegram => "telegram",
+            Self::Email => "email",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct SendError {
+    pub why: String,
+    /// try again
+    pub temporary: bool,
+    /// from the server
+    pub wait: Option<Duration>,
+}
+
+impl SendError {
+    fn refused(why: &str) -> Self {
+        Self { why: why.into(), temporary: false, wait: None }
+    }
+}
+
+impl From<String> for SendError {
+    fn from(why: String) -> Self {
+        Self { why, temporary: true, wait: None }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -75,18 +114,23 @@ impl Default for NotifyConfig {
 }
 
 impl NotifyConfig {
+    fn enabled(&self, channel: Channel) -> bool {
+        match channel {
+            Channel::Discord => self.discord_enabled,
+            Channel::Telegram => self.telegram_enabled,
+            Channel::Email => self.email_enabled,
+        }
+    }
+
     pub fn public(&self) -> PublicConfig {
-        let mask = |secret: &Option<String>| secret.as_ref().map(|_| MASK.to_string());
         PublicConfig {
             recoveries: self.recoveries,
             discord: PublicDiscord {
                 enabled: self.discord_enabled,
-                webhook_url: mask(&self.discord_webhook_url),
                 has_webhook_url: self.discord_webhook_url.is_some(),
             },
             telegram: PublicTelegram {
                 enabled: self.telegram_enabled,
-                bot_token: mask(&self.telegram_bot_token),
                 has_bot_token: self.telegram_bot_token.is_some(),
                 chat_id: self.telegram_chat_id.clone(),
             },
@@ -96,7 +140,6 @@ impl NotifyConfig {
                 port: self.email_port,
                 security: self.email_security,
                 username: self.email_username.clone(),
-                password: mask(&self.email_password),
                 has_password: self.email_password.is_some(),
                 from: self.email_from.clone(),
                 to: self.email_to.clone(),
@@ -130,7 +173,6 @@ pub struct PublicConfig {
 #[serde(rename_all = "camelCase")]
 pub struct PublicDiscord {
     pub enabled: bool,
-    pub webhook_url: Option<String>,
     pub has_webhook_url: bool,
 }
 
@@ -138,7 +180,6 @@ pub struct PublicDiscord {
 #[serde(rename_all = "camelCase")]
 pub struct PublicTelegram {
     pub enabled: bool,
-    pub bot_token: Option<String>,
     pub has_bot_token: bool,
     pub chat_id: String,
 }
@@ -151,7 +192,6 @@ pub struct PublicEmail {
     pub port: u16,
     pub security: Security,
     pub username: String,
-    pub password: Option<String>,
     pub has_password: bool,
     pub from: String,
     pub to: String,
@@ -197,7 +237,8 @@ pub struct EmailUpdate {
     pub to: Option<String>,
 }
 
-fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(from: D) -> Result<Option<Option<T>>, D::Error> {
+/// missing vs `null`
+pub(crate) fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(from: D) -> Result<Option<Option<T>>, D::Error> {
     Option::deserialize(from).map(Some)
 }
 
@@ -264,6 +305,8 @@ pub fn save(store: &Store, update: NotifyUpdate) -> Result<Result<PublicConfig, 
         }
     }
     if let Some(email) = update.email {
+        let server = (cfg.email_host.clone(), cfg.email_port, cfg.email_security);
+        let keeps_password = email.password.is_none() && cfg.email_password.is_some();
         if let Some(enabled) = email.enabled {
             cfg.email_enabled = enabled;
         }
@@ -287,6 +330,10 @@ pub fn save(store: &Store, update: NotifyUpdate) -> Result<Result<PublicConfig, 
         }
         if let Some(to) = email.to {
             cfg.email_to = to.trim().to_string();
+        }
+        // don't leak it to a new server
+        if keeps_password && server != (cfg.email_host.clone(), cfg.email_port, cfg.email_security) {
+            return Ok(Err("enter the smtp password again."));
         }
     }
 
@@ -335,25 +382,15 @@ fn valid_addr(text: &str) -> bool {
 }
 
 fn validate(cfg: &NotifyConfig) -> Result<(), &'static str> {
-    if let Some(url) = &cfg.discord_webhook_url {
-        if url == MASK {
-            return Err("enter a real discord webhook url.");
-        }
-        if has_ctrl(url) || valid_url(url).is_none() {
-            return Err("that's not a web address. it starts with http:// or https://.");
-        }
+    if cfg.discord_webhook_url.as_ref().is_some_and(|url| has_ctrl(url) || valid_url(url).is_none()) {
+        return Err("that's not a web address. it starts with http:// or https://.");
     }
     if cfg.discord_enabled && cfg.discord_webhook_url.is_none() {
         return Err("enter a discord webhook url.");
     }
 
-    if let Some(token) = &cfg.telegram_bot_token {
-        if token == MASK {
-            return Err("enter a real telegram bot token.");
-        }
-        if has_ws_or_ctrl(token) || !token.contains(':') {
-            return Err("that's not a valid telegram bot token.");
-        }
+    if cfg.telegram_bot_token.as_ref().is_some_and(|token| has_ws_or_ctrl(token) || !token.contains(':')) {
+        return Err("that's not a valid telegram bot token.");
     }
     if !cfg.telegram_chat_id.is_empty() && has_ws_or_ctrl(&cfg.telegram_chat_id) {
         return Err("that's not a valid telegram chat id.");
@@ -372,9 +409,6 @@ fn validate(cfg: &NotifyConfig) -> Result<(), &'static str> {
         return Err("invalid character in smtp username.");
     }
     if let Some(pass) = &cfg.email_password {
-        if pass == MASK {
-            return Err("enter a real smtp password.");
-        }
         if has_ctrl(pass) {
             return Err("invalid character in smtp password.");
         }
@@ -471,160 +505,101 @@ pub fn format_notice(notice: &Notice) -> (String, String) {
     }
 }
 
-pub async fn send_discord(client: &Client, webhook_url: &str, subject: &str, body: &str) -> Result<(), String> {
-    let payload = serde_json::json!({ "content": format!("**{subject}**\n{body}") });
-    let bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
-    let resp = client
-        .post(webhook_url)
-        .header("content-type", "application/json")
-        .body(bytes)
-        .send()
-        .await
-        .map_err(|e| format!("discord request failed: {}", e.without_url()))?;
-    if !resp.status().is_success() {
-        return Err(format!("discord returned {}.", resp.status().as_u16()));
+async fn post(client: &Client, channel: Channel, url: &str, payload: serde_json::Value) -> Result<(), SendError> {
+    let name = channel.name();
+    let request = client.post(url).header("content-type", "application/json").body(payload.to_string());
+    // url has the secret
+    let resp = request.send().await.map_err(|e| format!("{name} request failed: {}", e.without_url()))?;
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(());
     }
-    Ok(())
+    let limited = status == StatusCode::TOO_MANY_REQUESTS;
+    let mut seconds = resp.headers().get(RETRY_AFTER).and_then(|v| v.to_str().ok()?.parse::<f64>().ok());
+    if limited && seconds.is_none() {
+        // telegram puts it in the body
+        let body = resp.bytes().await.unwrap_or_default();
+        let said: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        seconds = said["parameters"]["retry_after"].as_f64();
+    }
+    Err(SendError {
+        why: format!("{name} returned {}.", status.as_u16()),
+        temporary: limited || status.is_server_error(),
+        wait: seconds.and_then(|s| Duration::try_from_secs_f64(s).ok()),
+    })
 }
 
-pub async fn send_telegram(
-    client: &Client,
-    token: &str,
-    chat_id: &str,
-    subject: &str,
-    body: &str,
-) -> Result<(), String> {
-    send_telegram_to(client, TELEGRAM_API, token, chat_id, subject, body).await
+async fn send_discord(client: &Client, webhook_url: &str, subject: &str, body: &str) -> Result<(), SendError> {
+    let payload = serde_json::json!({ "content": format!("**{subject}**\n{body}") });
+    post(client, Channel::Discord, webhook_url, payload).await
 }
 
-pub async fn send_telegram_to(
+async fn send_telegram(
     client: &Client,
     api_base: &str,
     token: &str,
     chat_id: &str,
     subject: &str,
     body: &str,
-) -> Result<(), String> {
-    let url = format!("{}/bot{token}/sendMessage", api_base.trim_end_matches('/'));
+) -> Result<(), SendError> {
     let payload = serde_json::json!({
         "chat_id": chat_id,
         "text": format!("{subject}\n{body}"),
         "disable_web_page_preview": true,
     });
-    let bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
-    let resp = client
-        .post(&url)
-        .header("content-type", "application/json")
-        .body(bytes)
-        .send()
-        .await
-        .map_err(|e| format!("telegram request failed: {}", e.without_url()))?;
-    if !resp.status().is_success() {
-        return Err(format!("telegram returned {}.", resp.status().as_u16()));
-    }
-    Ok(())
+    post(client, Channel::Telegram, &format!("{api_base}/bot{token}/sendMessage"), payload).await
 }
 
-pub async fn deliver(client: &Client, config: &NotifyConfig, notice: &Notice) {
-    if notice.state == NoticeState::Recovered && !config.recoveries {
+async fn send(
+    client: &Client,
+    config: &NotifyConfig,
+    channel: Channel,
+    subject: &str,
+    body: &str,
+) -> Result<(), SendError> {
+    match channel {
+        Channel::Discord => {
+            let Some(url) = &config.discord_webhook_url else {
+                return Err(SendError::refused("missing discord webhook url."));
+            };
+            send_discord(client, url, subject, body).await
+        }
+        Channel::Telegram => {
+            let Some(token) = &config.telegram_bot_token else {
+                return Err(SendError::refused("missing telegram bot token."));
+            };
+            send_telegram(client, TELEGRAM_API, token, &config.telegram_chat_id, subject, body).await
+        }
+        Channel::Email => smtp::send(&config.smtp(), subject, body).await,
+    }
+}
+
+pub async fn deliver(client: &Client, config: &NotifyConfig, channel: Channel, notice: &Notice) {
+    if !config.enabled(channel) || (notice.state == NoticeState::Recovered && !config.recoveries) {
         return;
     }
     let (subject, body) = format_notice(notice);
-    let discord = async {
-        if config.discord_enabled
-            && let Some(url) = &config.discord_webhook_url
-            && let Err(err) = send_discord(client, url, &subject, &body).await
-        {
-            eprintln!("blups: notify discord: {err}");
-        }
-    };
-    let telegram = async {
-        if config.telegram_enabled
-            && let Some(token) = &config.telegram_bot_token
-            && !config.telegram_chat_id.is_empty()
-            && let Err(err) = send_telegram(client, token, &config.telegram_chat_id, &subject, &body).await
-        {
-            eprintln!("blups: notify telegram: {err}");
-        }
-    };
-    let email = async {
-        if config.email_enabled
-            && let Err(err) = smtp::send(&config.smtp(), &subject, &body).await
-        {
-            eprintln!("blups: notify email: {err}");
-        }
-    };
-    tokio::join!(discord, telegram, email);
+    let mut waits = RETRY_WAITS.into_iter();
+    while let Err(error) = send(client, config, channel, &subject, &body).await {
+        let Some(wait) = waits.next().filter(|_| error.temporary) else {
+            eprintln!("blups: notify {}: {}", channel.name(), error.why);
+            return;
+        };
+        tokio::time::sleep(error.wait.unwrap_or(wait).min(LONGEST_WAIT)).await;
+    }
 }
 
-pub async fn send_test(
-    client: &Client,
-    config: &NotifyConfig,
-    only: Option<Channel>,
-) -> Result<Vec<TestResult>, &'static str> {
-    let subject = "[blups] test alert";
-    let body = "blups test alert. notifications are working.";
-    let want = |ch: Channel, enabled: bool| match only {
-        Some(target) => target == ch,
-        None => enabled,
-    };
-    let do_discord = want(Channel::Discord, config.discord_enabled);
-    let do_telegram = want(Channel::Telegram, config.telegram_enabled);
-    let do_email = want(Channel::Email, config.email_enabled);
-
-    if let Some(target) = only {
-        let configured = match target {
-            Channel::Discord => config.discord_webhook_url.is_some(),
-            Channel::Telegram => config.telegram_bot_token.is_some() && !config.telegram_chat_id.is_empty(),
-            Channel::Email => {
-                !config.email_host.is_empty() && !config.email_from.is_empty() && !config.email_to.is_empty()
-            }
-        };
-        if !configured {
-            return Err("fill in the channel settings first.");
-        }
-    } else if !(do_discord || do_telegram || do_email) {
+pub async fn send_test(client: &Client, config: &NotifyConfig) -> Result<Vec<TestResult>, &'static str> {
+    let enabled: Vec<Channel> = Channel::ALL.into_iter().filter(|channel| config.enabled(*channel)).collect();
+    if enabled.is_empty() {
         return Err("turn on a notification channel first.");
     }
-
-    let result = |channel: Channel, outcome: Result<(), String>| TestResult {
-        channel,
-        ok: outcome.is_ok(),
-        error: outcome.err(),
-    };
-
-    let (d, t, e) = tokio::join!(
-        async {
-            if !do_discord {
-                return None;
-            }
-            let res = match &config.discord_webhook_url {
-                Some(url) => send_discord(client, url, subject, body).await,
-                None => Err("missing discord webhook url.".into()),
-            };
-            Some(result(Channel::Discord, res))
-        },
-        async {
-            if !do_telegram {
-                return None;
-            }
-            let res = match &config.telegram_bot_token {
-                Some(token) if !config.telegram_chat_id.is_empty() => {
-                    send_telegram(client, token, &config.telegram_chat_id, subject, body).await
-                }
-                _ => Err("missing telegram bot token or chat id.".into()),
-            };
-            Some(result(Channel::Telegram, res))
-        },
-        async {
-            if !do_email {
-                return None;
-            }
-            let res = smtp::send(&config.smtp(), subject, body).await;
-            Some(result(Channel::Email, res))
-        },
-    );
-    Ok([d, t, e].into_iter().flatten().collect())
+    let body = "blups test alert. notifications are working.";
+    let sends = enabled.into_iter().map(async |channel| {
+        let error = send(client, config, channel, "[blups] test alert", body).await.err().map(|error| error.why);
+        TestResult { channel, ok: error.is_none(), error }
+    });
+    Ok(join_all(sends).await)
 }
 
 #[cfg(test)]
@@ -646,7 +621,7 @@ mod tests {
     }
 
     #[test]
-    fn config_masks_preserves_and_clears_secrets() {
+    fn config_hides_preserves_and_clears_secrets() {
         let (_dir, store) = store();
         let public = save(
             &store,
@@ -680,11 +655,8 @@ mod tests {
         assert!(!json.contains("secret-token"));
         assert!(!json.contains("ABC-secret"));
         assert!(!json.contains("mail-secret"));
-        assert_eq!(public.discord.webhook_url.as_deref(), Some(MASK));
         assert!(public.discord.has_webhook_url);
-        assert_eq!(public.telegram.bot_token.as_deref(), Some(MASK));
         assert!(public.telegram.has_bot_token);
-        assert_eq!(public.email.password.as_deref(), Some(MASK));
         assert!(public.email.has_password);
         assert!(!public.recoveries);
 
@@ -713,7 +685,6 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(!cleared.discord.has_webhook_url);
-        assert_eq!(cleared.discord.webhook_url, None);
     }
 
     #[test]
@@ -726,10 +697,6 @@ mod tests {
             },
             NotifyUpdate {
                 discord: Some(DiscordUpdate { webhook_url: Some(Some("ftp://x".into())), ..Default::default() }),
-                ..Default::default()
-            },
-            NotifyUpdate {
-                discord: Some(DiscordUpdate { webhook_url: Some(Some(MASK.into())), ..Default::default() }),
                 ..Default::default()
             },
             NotifyUpdate {
@@ -748,6 +715,41 @@ mod tests {
         for update in bad {
             assert!(save(&store, update).unwrap().is_err());
         }
+    }
+
+    #[test]
+    fn a_saved_password_only_goes_to_the_server_it_was_entered_for() {
+        let (_dir, store) = store();
+        let set = |email| save(&store, NotifyUpdate { email: Some(email), ..Default::default() }).unwrap();
+        let password = || Some(Some("mail-secret".to_string()));
+        let host = |name: &str| Some(name.to_string());
+        let first = EmailUpdate {
+            host: host("smtp.example.com"),
+            username: host("ops"),
+            password: password(),
+            ..Default::default()
+        };
+        set(first).unwrap();
+
+        let moves = || {
+            [
+                EmailUpdate { host: host("smtp.example.org"), ..Default::default() },
+                EmailUpdate { port: Some(2525), ..Default::default() },
+                EmailUpdate { security: Some(Security::None), ..Default::default() },
+            ]
+        };
+        for update in moves() {
+            assert_eq!(set(update).unwrap_err(), "enter the smtp password again.");
+        }
+        assert_eq!(load(&store).unwrap().email_host, "smtp.example.com");
+
+        // same server
+        set(EmailUpdate { host: host("smtp.example.com"), to: host("ops@example.com"), ..Default::default() }).unwrap();
+        for update in moves() {
+            set(EmailUpdate { password: password(), ..update }).unwrap();
+        }
+        set(EmailUpdate { host: host("smtp.example.net"), password: Some(None), ..Default::default() }).unwrap();
+        assert!(load(&store).unwrap().email_password.is_none());
     }
 
     #[test]
@@ -824,16 +826,64 @@ mod tests {
 
         let client = crate::speed::client().unwrap();
         send_discord(&client, &format!("{base}/webhook/secret-hook"), "subj", "body").await.unwrap();
-        send_telegram_to(&client, &base, "123:super-secret-bot", "42", "subj", "body").await.unwrap();
+        send_telegram(&client, &base, "123:super-secret-bot", "42", "subj", "body").await.unwrap();
         let recorded = seen.lock().unwrap().clone();
         assert_eq!(recorded.len(), 2);
         assert!(recorded[0].1.contains("subj") && recorded[0].1.contains("body"));
         assert!(recorded[1].1.contains("\"chat_id\":\"42\""));
 
-        let err = send_discord(&client, &format!("{base}/fail/never-leak"), "s", "b").await.unwrap_err();
+        let err = send_discord(&client, &format!("{base}/fail/never-leak"), "s", "b").await.unwrap_err().why;
         assert!(!err.contains("never-leak"), "{err}");
 
-        let err = send_telegram_to(&client, "http://127.0.0.1:1", "999:never-leak", "1", "s", "b").await.unwrap_err();
+        let err = send_telegram(&client, "http://127.0.0.1:1", "999:never-leak", "1", "s", "b").await.unwrap_err().why;
         assert!(!err.contains("never-leak"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn only_temporary_errors_are_tried_again() {
+        let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = asked.clone();
+        let answer = async move |axum::extract::Path(code): axum::extract::Path<u16>| {
+            seen.lock().unwrap().push(code.to_string());
+            (StatusCode::from_u16(code).unwrap(), [("Retry-After", "0")])
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route("/{code}", post(answer));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let client = crate::speed::client().unwrap();
+        for (code, state, recoveries, times) in [
+            (204, NoticeState::Alert, false, 1),
+            (404, NoticeState::Alert, true, 1),
+            (429, NoticeState::Alert, true, 4),
+            (503, NoticeState::Alert, true, 4),
+            (204, NoticeState::Recovered, true, 1),
+            (204, NoticeState::Recovered, false, 0),
+        ] {
+            let config = NotifyConfig {
+                recoveries,
+                discord_enabled: true,
+                discord_webhook_url: Some(format!("{base}/{code}")),
+                ..Default::default()
+            };
+            let notice = Notice { at: 0, state, subject: NoticeSubject::HostDisk { disk_pct: 92 } };
+            for channel in Channel::ALL {
+                deliver(&client, &config, channel, &notice).await;
+            }
+            assert_eq!(std::mem::take(&mut *asked.lock().unwrap()).len(), times, "{code} {state:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn telegram_says_how_long_to_wait_in_the_body() {
+        let limited = async || (StatusCode::TOO_MANY_REQUESTS, r#"{"ok": false, "parameters": {"retry_after": 7}}"#);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route("/{bot}/sendMessage", post(limited));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = crate::speed::client().unwrap();
+        let error = send_telegram(&client, &base, "1:x", "42", "s", "b").await.unwrap_err();
+        assert_eq!((error.temporary, error.wait), (true, Some(Duration::from_secs(7))));
     }
 }

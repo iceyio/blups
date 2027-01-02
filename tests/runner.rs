@@ -238,15 +238,16 @@ async fn settings_are_kept_and_a_new_url_is_tried_at_once() {
     let setup = setup(vec![FakeContainer::new("gitea", "web")]).await;
     setup.until("gitea", |s| s.projects.len() == 1).await;
     let own = Settings { name: Some("My Gitea".into()), url: Some(site().await), color: Some(4), hidden: None };
-    let check = setup.handle.set("gitea", own.clone()).await.unwrap().expect("a new url is checked");
+    let set = async |settings: Settings| setup.handle.update("gitea", move |s| *s = settings).await;
+    let check = set(own.clone()).await.unwrap().expect("a new url is checked");
     assert_eq!(check.status, Some(200));
     let snapshot = setup.until("the first time", |s| s.projects[0].speed.state == SpeedState::Learning).await;
     let gitea = &snapshot.projects[0];
     assert_eq!((gitea.name.as_str(), gitea.color, gitea.speed.url.clone()), ("My Gitea", 4, own.url.clone()));
     assert_eq!(setup.store.settings("gitea").unwrap(), own);
-    assert_eq!(setup.handle.set("gitea", own).await.unwrap(), None, "the same url is not new");
+    assert_eq!(set(own).await.unwrap(), None, "the same url is not new");
 
-    setup.handle.set("gitea", Settings { hidden: Some(true), ..Default::default() }).await.unwrap();
+    set(Settings { hidden: Some(true), ..Default::default() }).await.unwrap();
     setup.until("nothing", |s| s.projects.is_empty()).await;
     let hidden = setup.handle.elsewhere().await;
     assert_eq!((hidden[0].key.as_str(), hidden[0].hidden, hidden[0].gone), ("gitea", true, false));
@@ -276,7 +277,7 @@ async fn disk_full_keeps_jar_live() {
     let later = setup.until("a later one", |s| s.at > first.at + 1500).await;
     assert!(later.docker_ok);
     assert_eq!(texts(&setup.handle.logs("gitea", None, None, 9).await.unwrap().lines), ["still readable"]);
-    assert!(setup.handle.set("gitea", Settings::default()).await.is_err(), "the owner is told it was not saved");
+    assert!(setup.handle.update("gitea", |_| {}).await.is_err(), "the owner is told it was not saved");
     setup.fake.die("gitea-web-1", 1);
     setup.until("the crash", |s| s.projects[0].presence == Presence::Fallen).await;
     drop(setup.dir);

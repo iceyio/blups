@@ -14,7 +14,7 @@ use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use futures_util::{Stream, StreamExt, stream};
 use rust_embed::Embed;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep};
@@ -22,7 +22,7 @@ use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep};
 use crate::auth::{Auth, Refused};
 use crate::docker::{DockerError, LogLine};
 use crate::model::{Incident, Minute};
-use crate::notify::{self, Channel, NotifyUpdate};
+use crate::notify::{self, NotifyUpdate, present};
 use crate::runner::{Elsewhere, Handle, Logs};
 use crate::speed::valid_url;
 use crate::store::{COLORS, SESSION_LIFE, StoreError};
@@ -412,10 +412,6 @@ struct Change {
     hidden: Option<Option<bool>>,
 }
 
-fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(from: D) -> Result<Option<Option<T>>, D::Error> {
-    Option::deserialize(from).map(Some)
-}
-
 async fn change(State(app): Shared, Path(key): Path<String>, Json(change): Json<Change>) -> Answer<Response> {
     let refuse = |why| Err(Failure(StatusCode::BAD_REQUEST, why));
     let text = |given: Option<String>| given.map(|text| text.trim().to_string()).filter(|text| !text.is_empty());
@@ -476,14 +472,8 @@ async fn save_notifications(
     }
 }
 
-#[derive(Default, Deserialize)]
-struct TestRequest {
-    channel: Option<Channel>,
-}
-
-async fn test_notifications(State(app): Shared, body: Option<Json<TestRequest>>) -> Answer<Response> {
-    let channel = body.and_then(|Json(req)| req.channel);
-    match app.handle.test_notifications(channel).await? {
+async fn test_notifications(State(app): Shared) -> Answer<Response> {
+    match app.handle.test_notifications().await? {
         Ok(results) => Ok(Json(json!({"results": results})).into_response()),
         Err(why) => Err(Failure(StatusCode::BAD_REQUEST, why)),
     }

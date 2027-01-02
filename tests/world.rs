@@ -464,7 +464,7 @@ fn dismiss_keeps_a_project_that_still_has_containers() {
 }
 
 #[test]
-fn crash_clears_after_60s_running() {
+fn crash_clears_after_10_minutes_running() {
     // same container, then a replacement
     for id in ["a", "new"] {
         let mut old = container("other", "gitea");
@@ -475,7 +475,7 @@ fn crash_clears_after_60s_running() {
         assert_eq!(sim.project("gitea").problems, [fell("gitea-a")], "a twin that never stopped is no replacement");
         let back = Container { started: Some(sim.now), ..container(id, "gitea") };
         sim.list(&[back, container("twin", "gitea"), old]);
-        sim.wait(59 * SECOND);
+        sim.wait(10 * MINUTE - SECOND);
         assert_eq!(sim.project("gitea").problems, [fell("gitea-a")]);
         sim.wait(2 * SECOND);
         assert_eq!(sim.project("gitea").problems, []);
@@ -498,7 +498,7 @@ fn restart_loop_is_one_incident() {
     assert_eq!(sim.project("gitea").problems, [fell("gitea-a")]);
     assert!(sim.ends().is_empty());
     sim.event("a", Action::Start);
-    sim.wait(61 * SECOND);
+    sim.wait(10 * MINUTE + SECOND);
     assert_eq!(sim.project("gitea").problems, []);
     assert_eq!(sim.ends().len(), 1);
 }
@@ -744,7 +744,7 @@ fn a_replacement_may_have_a_new_time_in_its_name() {
     assert_eq!(sim.project("gitea").face, Face::FellOver);
     sim.event("a", Action::Destroy);
     sim.list(&[Container { started: Some(sim.now), ..deployed("b", "20261228T093000") }]);
-    sim.wait(61 * SECOND);
+    sim.wait(10 * MINUTE + SECOND);
     assert_eq!(sim.project("gitea").problems, []);
 }
 
@@ -902,11 +902,11 @@ fn incident_notifications_dedup_restarts_and_skip_non_recoveries() {
     sim.send(Input::Dismiss("gitea".into()));
     assert!(sim.notices().is_empty());
 
-    // recovery fires after 60s steady running
+    // recovers after 10 minutes
     sim.event("a", Action::Die { exit_code: 1 });
     sim.effects.clear();
     sim.event("a", Action::Start);
-    sim.wait(61 * SECOND);
+    sim.wait(10 * MINUTE + SECOND);
     let notices = sim.notices();
     assert_eq!(notices.len(), 1);
     assert_eq!(notices[0].state, NoticeState::Recovered);
@@ -943,6 +943,45 @@ fn incident_notifications_dedup_restarts_and_skip_non_recoveries() {
     sim.effects.clear();
     sim.event("a", Action::Die { exit_code: 1 });
     sim.event("a", Action::Start);
-    sim.wait(61 * SECOND);
+    sim.wait(10 * MINUTE + SECOND);
     assert!(sim.notices().is_empty());
+}
+
+#[test]
+fn a_slow_crash_loop_notifies_once() {
+    let mut sim = Sim::with(&[container("a", "gitea")]);
+    sim.effects.clear();
+    for _ in 0..50 {
+        sim.event("a", Action::Die { exit_code: 1 });
+        sim.wait(SECOND);
+        sim.event("a", Action::Start);
+        sim.wait(70 * SECOND);
+    }
+    assert_eq!(sim.notices().len(), 1);
+    assert_eq!(sim.saves().last().unwrap().count, 50);
+}
+
+#[test]
+fn a_crash_before_the_settings_arrive_waits_for_them() {
+    for (hidden, expected) in [(true, 0), (false, 1)] {
+        let mut world = World::new(0);
+        world.apply(Input::DockerUp(true), T);
+        world.apply(Input::Event(DockerEvent { at: T, id: "a".into(), action: Action::Die { exit_code: 1 } }), T);
+        let notices = |effects: Vec<Effect>| effects.iter().filter(|e| matches!(e, Effect::Notify(_))).count();
+        assert_eq!(notices(world.apply(Input::Listed(vec![exited(container("a", "gitea"), 1)]), T)), 0);
+        let settings = Settings { hidden: Some(hidden), ..Default::default() };
+        let input = Input::Settings { project: "gitea".into(), settings };
+        assert_eq!(notices(world.apply(input.clone(), T)), expected, "hidden: {hidden}");
+        assert_eq!(notices(world.apply(input, T)), 0, "only the first settings send it");
+    }
+}
+
+#[test]
+fn the_page_shows_low_memory_as_long_as_the_alert_is_open() {
+    let mut sim = Sim::with(&[container("a", "gitea")]);
+    sim.mem("a", 500);
+    for (mem_available, low) in [(480, false), (390, true), (480, true), (600, false)] {
+        sim.send(Input::Host(Host { mem_available, mem_total: 4000, ..Default::default() }));
+        assert_eq!(sim.project("gitea").problems.contains(&Problem::MachineTight), low, "{mem_available}");
+    }
 }

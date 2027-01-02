@@ -113,8 +113,9 @@
     ownScroll = -1
     if (byUs) return
     atEnd = list.scrollTop + list.clientHeight >= list.scrollHeight - 20
-    if (atTop) feed.loadOlder()
-    else if (atEnd) loadNewer()
+    // short lists are at both ends
+    if (atEnd) loadNewer()
+    else if (atTop) feed.loadOlder()
   }
 
   function latest() {

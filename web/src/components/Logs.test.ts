@@ -384,3 +384,18 @@ test('text filter hides lone marker when nothing matches and clears via button o
   expect((input as HTMLInputElement).value).toBe('')
   expect(texts()).toEqual(['boot complete', '01:02, responses got slow', 'listening on 80'])
 })
+
+test('a filter with few matches keeps the newest lines and the live feed', { timeout: 30_000 }, async () => {
+  const asked = serve({
+    'GET /api/projects/gitea/logs': { lines: [...many(4999, 1000), line(5999, 'error, newest')], unreadable: [] },
+    'GET /api/projects/gitea/logs?before=1001': { lines: many(200, 800), unreadable: [] },
+  })
+  await open()
+  await userEvent.click(screen.getByRole('textbox', { name: 'filter logs' }))
+  await userEvent.paste('error')
+  // browsers do this when the list shrinks
+  await scrollTo(0)
+  FakeSocket.all[0].say([line(6000, 'error, live')])
+  await vi.waitFor(() => expect(texts()).toEqual(['error, newest', 'error, live']))
+  expect([asked.length, FakeSocket.all[0].closed]).toEqual([1, false])
+})

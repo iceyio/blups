@@ -5,12 +5,16 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use jiff::Timestamp;
 use jiff::fmt::rfc2822::DateTimePrinter;
-use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, RootCertStore};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
+use tokio_rustls::rustls::crypto::aws_lc_rs;
+use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+
+use super::SendError;
 
 const SMTP_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_REPLY_LINES: usize = 64;
@@ -54,7 +58,13 @@ pub struct SmtpConfig {
     pub to: String,
 }
 
-pub async fn send(config: &SmtpConfig, subject: &str, body: &str) -> Result<(), String> {
+type Connector = fn() -> Result<TlsConnector, String>;
+
+pub async fn send(config: &SmtpConfig, subject: &str, body: &str) -> Result<(), SendError> {
+    send_with(tls_connector, config, subject, body).await
+}
+
+async fn send_with(connector: Connector, config: &SmtpConfig, subject: &str, body: &str) -> Result<(), SendError> {
     check_header("host", &config.host)?;
     check_header("from", &config.from)?;
     check_header("to", &config.to)?;
@@ -65,7 +75,7 @@ pub async fn send(config: &SmtpConfig, subject: &str, body: &str) -> Result<(), 
     if let Some(pass) = &config.password {
         check_header("password", pass)?;
     }
-    tokio::time::timeout(SMTP_TIMEOUT, send_inner(config, subject, body))
+    tokio::time::timeout(SMTP_TIMEOUT, send_inner(connector, config, subject, body))
         .await
         .map_err(|_| "smtp timed out.".to_string())?
 }
@@ -86,7 +96,11 @@ fn tls_connector() -> Result<TlsConnector, String> {
     if roots.is_empty() {
         return Err("no tls root certificates found.".into());
     }
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    trusting(roots)
+}
+
+fn trusting(roots: RootCertStore) -> Result<TlsConnector, String> {
+    let provider = Arc::new(aws_lc_rs::default_provider());
     let cfg = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("tls config failed: {e}"))?
@@ -95,16 +109,22 @@ fn tls_connector() -> Result<TlsConnector, String> {
     Ok(TlsConnector::from(Arc::new(cfg)))
 }
 
-async fn send_inner(config: &SmtpConfig, subject: &str, body: &str) -> Result<(), String> {
+async fn encrypt(
+    connector: Connector,
+    config: &SmtpConfig,
+    tcp: TcpStream,
+) -> Result<BufReader<TlsStream<TcpStream>>, String> {
+    let server = ServerName::try_from(config.host.clone()).map_err(|_| "invalid smtp host name.".to_string())?;
+    let tls = connector()?.connect(server, tcp).await.map_err(|e| format!("smtp tls failed: {e}"))?;
+    Ok(BufReader::new(tls))
+}
+
+async fn send_inner(connector: Connector, config: &SmtpConfig, subject: &str, body: &str) -> Result<(), SendError> {
     let addr = (config.host.as_str(), config.port);
     let tcp = TcpStream::connect(addr).await.map_err(|e| format!("can't connect to smtp: {e}"))?;
     match config.security {
         Security::Tls => {
-            let connector = tls_connector()?;
-            let server =
-                ServerName::try_from(config.host.clone()).map_err(|_| "invalid smtp host name.".to_string())?;
-            let tls = connector.connect(server, tcp).await.map_err(|e| format!("smtp tls failed: {e}"))?;
-            let mut stream = BufReader::new(tls);
+            let mut stream = encrypt(connector, config, tcp).await?;
             expect(&mut stream, &[220], "greeting").await?;
             let caps = ehlo(&mut stream).await?;
             finish(&mut stream, &caps, config, subject, body).await
@@ -114,16 +134,11 @@ async fn send_inner(config: &SmtpConfig, subject: &str, body: &str) -> Result<()
             expect(&mut stream, &[220], "greeting").await?;
             let caps = ehlo(&mut stream).await?;
             if !has_capability(&caps, "STARTTLS") {
-                return Err("smtp server does not support starttls.".into());
+                return Err(SendError::refused("smtp server does not support starttls."));
             }
             send_cmd(&mut stream, "STARTTLS").await?;
             expect(&mut stream, &[220], "STARTTLS").await?;
-            let tcp = stream.into_inner();
-            let connector = tls_connector()?;
-            let server =
-                ServerName::try_from(config.host.clone()).map_err(|_| "invalid smtp host name.".to_string())?;
-            let tls = connector.connect(server, tcp).await.map_err(|e| format!("smtp tls failed: {e}"))?;
-            let mut stream = BufReader::new(tls);
+            let mut stream = encrypt(connector, config, stream.into_inner()).await?;
             let caps = ehlo(&mut stream).await?;
             finish(&mut stream, &caps, config, subject, body).await
         }
@@ -142,7 +157,7 @@ async fn finish<S: AsyncRead + AsyncWrite + Unpin>(
     config: &SmtpConfig,
     subject: &str,
     body: &str,
-) -> Result<(), String> {
+) -> Result<(), SendError> {
     if let Some(user) = config.username.as_deref().filter(|u| !u.is_empty()) {
         let pass = config.password.as_deref().unwrap_or("");
         authenticate(stream, caps, user, pass).await?;
@@ -163,7 +178,7 @@ async fn finish<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(())
 }
 
-async fn ehlo<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut BufReader<S>) -> Result<Vec<String>, String> {
+async fn ehlo<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut BufReader<S>) -> Result<Vec<String>, SendError> {
     send_cmd(stream, "EHLO blups").await?;
     let (_, lines) = expect(stream, &[250], "EHLO").await?;
     Ok(lines)
@@ -174,7 +189,7 @@ async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
     caps: &[String],
     user: &str,
     pass: &str,
-) -> Result<(), String> {
+) -> Result<(), SendError> {
     let mechs = auth_mechanisms(caps);
     if mechs.iter().any(|m| m == "PLAIN") || mechs.is_empty() {
         let token = STANDARD.encode(format!("\0{user}\0{pass}").as_bytes());
@@ -191,7 +206,7 @@ async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
         expect(stream, &[235], "AUTH LOGIN").await?;
         return Ok(());
     }
-    Err("smtp server does not support plain or login auth.".into())
+    Err(SendError::refused("smtp server does not support plain or login auth."))
 }
 
 fn has_capability(caps: &[String], wanted: &str) -> bool {
@@ -222,10 +237,12 @@ async fn expect<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut BufReader<S>,
     wanted: &[u16],
     step: &str,
-) -> Result<(u16, Vec<String>), String> {
+) -> Result<(u16, Vec<String>), SendError> {
     let (code, lines) = read_reply(stream).await?;
     if !wanted.contains(&code) {
-        return Err(format!("smtp {step} rejected ({code})."));
+        // 4xx = try later
+        let temporary = code / 100 == 4;
+        return Err(SendError { why: format!("smtp {step} rejected ({code})."), temporary, wait: None });
     }
     Ok((code, lines))
 }
@@ -255,7 +272,7 @@ async fn read_reply<S: AsyncRead + AsyncWrite + Unpin>(
         }
         let line_code: u16 = line[..3].parse().map_err(|_| "smtp sent an invalid reply.".to_string())?;
         let sep = line.as_bytes().get(3).copied().unwrap_or(b' ');
-        let body = if line.len() > 4 { &line[4..] } else { "" };
+        let body = line.get(4..).unwrap_or("");
         lines.push(body.to_string());
         if sep == b' ' {
             return Ok((line_code, lines));
@@ -307,8 +324,59 @@ fn encode_subject(subject: &str) -> String {
 #[cfg(test)]
 mod tests {
     use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+    use tokio_rustls::rustls::ServerConfig;
+    use tokio_rustls::rustls::pki_types::pem::PemObject;
+    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
     use super::*;
+
+    // self-signed, tests only
+    const CERT: &[u8] = include_bytes!("../../tests/fixtures/smtp/cert.pem");
+    const KEY: &[u8] = include_bytes!("../../tests/fixtures/smtp/key.pem");
+
+    fn test_connector() -> Result<TlsConnector, String> {
+        let mut roots = RootCertStore::empty();
+        roots.add(CertificateDer::from_pem_slice(CERT).unwrap()).unwrap();
+        trusting(roots)
+    }
+
+    fn test_acceptor() -> TlsAcceptor {
+        let (cert, key) = (CertificateDer::from_pem_slice(CERT).unwrap(), PrivateKeyDer::from_pem_slice(KEY).unwrap());
+        let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .unwrap();
+        TlsAcceptor::from(Arc::new(config))
+    }
+
+    async fn encrypted_smtp(security: Security) -> (u16, tokio::task::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            if security == Security::StartTls {
+                let mut plain = BufReader::new(tcp);
+                send_cmd(&mut plain, "220 mock ready").await.unwrap();
+                let mut line = String::new();
+                for reply in ["250 STARTTLS", "220 go"] {
+                    plain.read_line(&mut line).await.unwrap();
+                    send_cmd(&mut plain, reply).await.unwrap();
+                }
+                assert_eq!(line, "EHLO blups\r\nSTARTTLS\r\n");
+                tcp = plain.into_inner();
+            }
+            let Ok(tls) = test_acceptor().accept(tcp).await else { return vec![] };
+            let mut stream = BufReader::new(tls);
+            if security == Security::Tls {
+                send_cmd(&mut stream, "220 mock ready").await.unwrap();
+            }
+            converse(&mut stream, &["localhost", "AUTH PLAIN"], None).await
+        });
+        (port, task)
+    }
 
     async fn mock_smtp(
         ehlo_lines: &'static [&'static str],
@@ -319,55 +387,63 @@ mod tests {
         let task = tokio::spawn(async move {
             let (tcp, _) = listener.accept().await.unwrap();
             let mut stream = BufReader::new(tcp);
-            let mut seen = Vec::new();
             send_cmd(&mut stream, "220 mock ready").await.unwrap();
-            let mut in_data = false;
-            let mut line = String::new();
-            loop {
-                line.clear();
-                if stream.read_line(&mut line).await.unwrap() == 0 {
-                    break;
-                }
-                let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
-                seen.push(trimmed.clone());
-                if in_data {
-                    if trimmed == "." {
-                        in_data = false;
-                        send_cmd(&mut stream, "250 queued").await.unwrap();
-                    }
-                    continue;
-                }
-                let upper = trimmed.to_ascii_uppercase();
-                if upper.starts_with("EHLO") {
-                    for (i, cap) in ehlo_lines.iter().enumerate() {
-                        let sep = if i + 1 == ehlo_lines.len() { ' ' } else { '-' };
-                        send_cmd(&mut stream, &format!("250{sep}{cap}")).await.unwrap();
-                    }
-                } else if upper.starts_with("AUTH PLAIN") {
-                    send_cmd(&mut stream, auth_reply.unwrap_or("235 ok")).await.unwrap();
-                } else if upper == "AUTH LOGIN" {
-                    send_cmd(&mut stream, "334 VXNlcm5hbWU6").await.unwrap();
-                    line.clear();
-                    stream.read_line(&mut line).await.unwrap();
-                    seen.push(line.trim_end_matches(['\r', '\n']).to_string());
-                    send_cmd(&mut stream, "334 UGFzc3dvcmQ6").await.unwrap();
-                    line.clear();
-                    stream.read_line(&mut line).await.unwrap();
-                    seen.push(line.trim_end_matches(['\r', '\n']).to_string());
-                    send_cmd(&mut stream, auth_reply.unwrap_or("235 ok")).await.unwrap();
-                } else if upper.starts_with("MAIL FROM") || upper.starts_with("RCPT TO") {
-                    send_cmd(&mut stream, "250 ok").await.unwrap();
-                } else if upper == "DATA" {
-                    in_data = true;
-                    send_cmd(&mut stream, "354 end with .").await.unwrap();
-                } else if upper == "QUIT" {
-                    _ = send_cmd(&mut stream, "221 bye").await;
-                    break;
-                }
-            }
-            seen
+            converse(&mut stream, ehlo_lines, auth_reply).await
         });
         (port, task)
+    }
+
+    async fn converse<S: AsyncRead + AsyncWrite + Unpin>(
+        stream: &mut BufReader<S>,
+        ehlo_lines: &[&str],
+        auth_reply: Option<&str>,
+    ) -> Vec<String> {
+        let mut seen = Vec::new();
+        let mut in_data = false;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if stream.read_line(&mut line).await.unwrap() == 0 {
+                break;
+            }
+            let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
+            seen.push(trimmed.clone());
+            if in_data {
+                if trimmed == "." {
+                    in_data = false;
+                    send_cmd(stream, "250 queued").await.unwrap();
+                }
+                continue;
+            }
+            let upper = trimmed.to_ascii_uppercase();
+            if upper.starts_with("EHLO") {
+                for (i, cap) in ehlo_lines.iter().enumerate() {
+                    let sep = if i + 1 == ehlo_lines.len() { ' ' } else { '-' };
+                    send_cmd(stream, &format!("250{sep}{cap}")).await.unwrap();
+                }
+            } else if upper.starts_with("AUTH PLAIN") {
+                send_cmd(stream, auth_reply.unwrap_or("235 ok")).await.unwrap();
+            } else if upper == "AUTH LOGIN" {
+                send_cmd(stream, "334 VXNlcm5hbWU6").await.unwrap();
+                line.clear();
+                stream.read_line(&mut line).await.unwrap();
+                seen.push(line.trim_end_matches(['\r', '\n']).to_string());
+                send_cmd(stream, "334 UGFzc3dvcmQ6").await.unwrap();
+                line.clear();
+                stream.read_line(&mut line).await.unwrap();
+                seen.push(line.trim_end_matches(['\r', '\n']).to_string());
+                send_cmd(stream, auth_reply.unwrap_or("235 ok")).await.unwrap();
+            } else if upper.starts_with("MAIL FROM") || upper.starts_with("RCPT TO") {
+                send_cmd(stream, "250 ok").await.unwrap();
+            } else if upper == "DATA" {
+                in_data = true;
+                send_cmd(stream, "354 end with .").await.unwrap();
+            } else if upper == "QUIT" {
+                _ = send_cmd(stream, "221 bye").await;
+                break;
+            }
+        }
+        seen
     }
 
     fn base_config(port: u16, security: Security) -> SmtpConfig {
@@ -417,7 +493,7 @@ mod tests {
     #[tokio::test]
     async fn starttls_refuses_downgrade_when_missing() {
         let (port, _server) = mock_smtp(&["localhost"], None).await;
-        let err = send(&base_config(port, Security::StartTls), "hi", "body").await.unwrap_err();
+        let err = send(&base_config(port, Security::StartTls), "hi", "body").await.unwrap_err().why;
         assert!(err.contains("starttls"), "{err}");
     }
 
@@ -431,9 +507,39 @@ mod tests {
         let mut cfg = base_config(port, Security::None);
         cfg.username = Some("user".into());
         cfg.password = Some("super-secret-password".into());
-        let err = send(&cfg, "ok", "body").await.unwrap_err();
+        let err = send(&cfg, "ok", "body").await.unwrap_err().why;
         assert!(err.contains("535"), "{err}");
         assert!(!err.contains("super-secret-password"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn an_odd_reply_is_an_error_not_a_panic() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            // not utf-8
+            tcp.write_all(b"220\xa0mail ready\r\n").await.unwrap();
+        });
+        assert!(send(&base_config(port, Security::None), "ok", "body").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn sends_encrypted_and_only_to_a_trusted_server() {
+        for security in [Security::Tls, Security::StartTls] {
+            let (port, server) = encrypted_smtp(security).await;
+            let mut cfg = base_config(port, security);
+            (cfg.username, cfg.password) = (Some("user".into()), Some("s3cr3t".into()));
+            send_with(test_connector, &cfg, "hello", "gitea is down").await.unwrap();
+            let seen = server.await.unwrap();
+            assert!(seen.contains(&"gitea is down".to_string()), "{security:?}: {seen:?}");
+
+            let (port, server) = encrypted_smtp(security).await;
+            cfg.port = port;
+            let err = send(&cfg, "hello", "body").await.unwrap_err().why;
+            assert!(err.contains("tls failed"), "{security:?}: {err}");
+            assert!(server.await.unwrap().is_empty());
+        }
     }
 
     #[test]

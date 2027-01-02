@@ -97,9 +97,9 @@ const inside = async (projects: ProjectNow[], more: Partial<Snapshot> = {}, rout
     'GET /api/elsewhere': [],
     'GET /api/notifications': {
       recoveries: true,
-      discord: { enabled: false, webhookUrl: null, hasWebhookUrl: false },
-      telegram: { enabled: false, botToken: null, hasBotToken: false, chatId: '' },
-      email: { enabled: false, host: '', port: 587, security: 'starttls', username: '', password: null, hasPassword: false, from: '', to: '' },
+      discord: { enabled: false, hasWebhookUrl: false },
+      telegram: { enabled: false, hasBotToken: false, chatId: '' },
+      email: { enabled: false, host: '', port: 587, security: 'starttls', username: '', hasPassword: false, from: '', to: '' },
     },
     ...known,
     ...routes,

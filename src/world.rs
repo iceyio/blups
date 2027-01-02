@@ -16,8 +16,8 @@ const SECOND: Ms = 1000;
 const MINUTE: Ms = 60 * SECOND;
 /// redeploys remove a project for a moment
 const LEAVES_AFTER: Ms = 30 * SECOND;
-/// crash alert clears after this
-const STEADY_AFTER: Ms = MINUTE;
+/// crash alert clears after this. long enough for slow crash loops
+const STEADY_AFTER: Ms = 10 * MINUTE;
 /// keep the tail long enough to read the last lines
 const KEEP_TAIL: Ms = 10 * SECOND;
 /// logs saved before and after a slowdown or ram jump
@@ -380,7 +380,10 @@ impl World {
             }
             Input::Settings { project, settings } => {
                 if let Some(found) = self.projects.get_mut(&project) {
-                    found.settings = Some(settings);
+                    let first = found.settings.replace(settings).is_none();
+                    if first {
+                        out.extend(found.open.iter().filter_map(|open| found.alert_notice(&project, &open.incident)));
+                    }
                     found.settle_url(&project, now, &mut out);
                 }
             }
@@ -691,7 +694,7 @@ impl World {
             .map(|(key, project)| self.project_now(key, project))
             .collect();
 
-        if self.host.mem_available * 10 < self.host.mem_total
+        if self.mem_low
             && let Some(largest) = projects.iter_mut().filter(|p| p.mem > 0).max_by_key(|p| p.mem)
         {
             largest.problems.push(Problem::MachineTight);
@@ -902,8 +905,9 @@ impl Project {
         self.open.last_mut().expect("just pushed")
     }
 
+    /// none until we know if it's hidden
     fn alert_notice(&self, key: &str, incident: &Incident) -> Option<Effect> {
-        if self.hidden() {
+        if self.settings.is_none() || self.hidden() {
             return None;
         }
         Some(Effect::Notify(Notice {

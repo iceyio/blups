@@ -387,7 +387,6 @@ mod tests {
         let project = group_key(&c);
         let (messages, _) = mpsc::unbounded_channel();
         let (db, mut db_rx) = mpsc::unbounded_channel();
-        let (notify, _) = mpsc::channel(4);
         let (listed, _) = watch::channel(Arc::new(listed_map));
         let (watchers, _) = watch::channel(0);
         let shared = Arc::new(Shared {
@@ -402,7 +401,7 @@ mod tests {
             },
             messages,
             db,
-            notify,
+            notify: vec![],
             listed,
             watchers,
             relist: Default::default(),

@@ -82,15 +82,14 @@ export type NotifySecurity = 'starttls' | 'tls' | 'none'
 export type NotifyChannel = 'discord' | 'telegram' | 'email'
 export type NotificationConfig = {
   recoveries: boolean
-  discord: { enabled: boolean; webhookUrl: string | null; hasWebhookUrl: boolean }
-  telegram: { enabled: boolean; botToken: string | null; hasBotToken: boolean; chatId: string }
+  discord: { enabled: boolean; hasWebhookUrl: boolean }
+  telegram: { enabled: boolean; hasBotToken: boolean; chatId: string }
   email: {
     enabled: boolean
     host: string
     port: number
     security: NotifySecurity
     username: string
-    password: string | null
     hasPassword: boolean
     from: string
     to: string
@@ -163,6 +162,5 @@ export const api = {
   elsewhere: () => request<Elsewhere[]>('GET', '/elsewhere'),
   notifications: () => request<NotificationConfig>('GET', '/notifications'),
   saveNotifications: (update: NotificationUpdate) => request<NotificationConfig>('PATCH', '/notifications', update),
-  testNotifications: (channel?: NotifyChannel) =>
-    request<{ results: NotifyTestResult[] }>('POST', '/notifications/test', channel ? { channel } : {}),
+  testNotifications: () => request<{ results: NotifyTestResult[] }>('POST', '/notifications/test'),
 }
