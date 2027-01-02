@@ -1,7 +1,8 @@
 //! sqlite. calls block, so use spawn_blocking from async code
 use std::fs::{DirBuilder, OpenOptions};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Row, params};
@@ -26,33 +27,69 @@ pub type Result<T> = std::result::Result<T, StoreError>;
 pub type StoreError = Box<dyn std::error::Error + Send + Sync>;
 
 #[derive(Clone)]
-pub struct Store(Arc<Mutex<Connection>>);
+pub struct Store(Arc<Inner>);
+
+struct Inner {
+    dir: PathBuf,
+    db: Mutex<Connection>,
+    read_only: AtomicBool,
+}
 
 impl Store {
     pub fn open(dir: &Path) -> Result<Self> {
-        match Self::open_to_write(dir) {
+        let dir = dir.to_path_buf();
+        match Self::open_connection_rw(&dir) {
+            Ok(db) => Ok(Self(Arc::new(Inner { dir, db: Mutex::new(db), read_only: AtomicBool::new(false) }))),
             Err(error) if no_room(&error) => {
-                // todo: retry when there's space again, needs a restart for now
-                let store = Self::open_to_read(&dir.join("blups.db")).map_err(|_| error)?;
-                eprintln!("blups: the disk is full or can't be written. nothing is saved until blups starts again.");
-                Ok(store)
+                let db = Self::open_connection_ro(&dir.join("blups.db")).map_err(|_| error)?;
+                eprintln!("blups: the disk is full or can't be written. retrying until space is available.");
+                Ok(Self(Arc::new(Inner { dir, db: Mutex::new(db), read_only: AtomicBool::new(true) })))
             }
-            opened => opened,
+            Err(error) => Err(error),
         }
     }
 
+    pub fn is_read_only(&self) -> bool {
+        self.0.read_only.load(Ordering::Acquire)
+    }
+
+    /// retries opening read-write and probes a real page write before swapping
+    pub fn try_reopen_writable(&self) -> bool {
+        if !self.is_read_only() {
+            return false;
+        }
+        let Ok(new_db) = Self::open_connection_rw(&self.0.dir) else { return false };
+        let version: i64 = match new_db.pragma_query_value(None, "user_version", |row| row.get(0)) {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+        if new_db.pragma_update(None, "user_version", version).is_err() {
+            return false;
+        }
+        if end_left_open_in(&new_db).is_err() {
+            return false;
+        }
+        let mut db = self.db();
+        if !self.is_read_only() {
+            return false;
+        }
+        *db = new_db;
+        self.0.read_only.store(false, Ordering::Release);
+        true
+    }
+
     /// immutable, a normal open needs space for the journal
-    fn open_to_read(path: &Path) -> Result<Self> {
+    fn open_connection_ro(path: &Path) -> Result<Connection> {
         let path = path.to_str().ok_or("the folder's name is not text")?;
         let path = path.replace('%', "%25").replace('?', "%3f").replace('#', "%23");
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
         let db = Connection::open_with_flags(format!("file:{path}?immutable=1"), flags)?;
         db.pragma_update(None, "temp_store", "MEMORY")?;
         db.query_row("SELECT count(*) FROM projects", [], |_| Ok(()))?;
-        Ok(Self(Arc::new(Mutex::new(db))))
+        Ok(db)
     }
 
-    fn open_to_write(dir: &Path) -> Result<Self> {
+    fn open_connection_rw(dir: &Path) -> Result<Connection> {
         DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
         let path = dir.join("blups.db");
         // sqlite copies this mode to its journal files
@@ -75,21 +112,16 @@ impl Store {
         if version < 3 {
             db.execute_batch(ADD_MINUTES_MS_INDEX)?;
         }
-        Ok(Self(Arc::new(Mutex::new(db))))
+        Ok(db)
     }
 
     /// incidents still open from the last run. use the last saved minute as the end
     pub fn end_left_open(&self) -> Result<()> {
-        self.db().execute(
-            "UPDATE incidents SET end = max(start, coalesce(
-                (SELECT max(at) FROM minutes WHERE minutes.project = incidents.project), 0)) WHERE end IS NULL",
-            [],
-        )?;
-        Ok(())
+        end_left_open_in(&self.db())
     }
 
     fn db(&self) -> MutexGuard<'_, Connection> {
-        self.0.lock().unwrap()
+        self.0.db.lock().unwrap()
     }
 
     pub fn add_minutes(&self, minutes: &[(String, Minute)]) -> Result<()> {
@@ -268,7 +300,7 @@ impl Store {
     }
 
     pub fn add_session(&self, hash: &[u8], now: Ms) -> Result<()> {
-        self.db().execute("INSERT INTO sessions (hash, created) VALUES (?, ?)", params![hash, now])?;
+        self.db().execute("INSERT OR IGNORE INTO sessions (hash, created) VALUES (?, ?)", params![hash, now])?;
         Ok(())
     }
 
@@ -346,6 +378,15 @@ BEGIN;
 CREATE INDEX IF NOT EXISTS minutes_ms ON minutes (project, ms) WHERE ms IS NOT NULL;
 PRAGMA user_version = 3;
 COMMIT;";
+
+fn end_left_open_in(db: &Connection) -> Result<()> {
+    db.execute(
+        "UPDATE incidents SET end = max(start, coalesce(
+            (SELECT max(at) FROM minutes WHERE minutes.project = incidents.project), 0)) WHERE end IS NULL",
+        [],
+    )?;
+    Ok(())
+}
 
 fn palette_in(db: &Connection, project: &str) -> Result<u8> {
     let find = || {
@@ -702,8 +743,8 @@ mod tests {
         let writable: i64 = store.db().pragma_query_value(None, "temp_store", |row| row.get(0)).unwrap();
         assert_eq!(writable, 2);
         drop(store);
-        let ro = Store::open_to_read(&dir.path().join("data").join("blups.db")).unwrap();
-        let readonly: i64 = ro.db().pragma_query_value(None, "temp_store", |row| row.get(0)).unwrap();
+        let ro = Store::open_connection_ro(&dir.path().join("data").join("blups.db")).unwrap();
+        let readonly: i64 = ro.pragma_query_value(None, "temp_store", |row| row.get(0)).unwrap();
         assert_eq!(readonly, 2);
     }
 
@@ -760,5 +801,36 @@ mod tests {
         assert_eq!(new, Settings { hidden: Some(true), ..first });
         assert_eq!(palette, 0);
         assert_eq!(store.settings("gitea").unwrap(), new);
+    }
+
+    #[test]
+    fn read_only_store_recovers_when_writable_again() {
+        if is_root() {
+            return;
+        }
+        let (dir, store) = open();
+        store.save_incident(&incident(NOW, NOW)).unwrap();
+        add_minute(&store, "gitea", minute(NOW + 60_000, None)).unwrap();
+        store.set_secret("password", Some("hash")).unwrap();
+        drop(store);
+
+        let data = dir.path().join("data");
+        let db = data.join("blups.db");
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o400)).unwrap();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let store = Store::open(&data).unwrap();
+        assert!(store.is_read_only());
+        assert!(!store.try_reopen_writable());
+
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        assert!(store.try_reopen_writable());
+        assert!(!store.is_read_only());
+        assert!(!store.try_reopen_writable(), "already writable");
+        assert!(store.incident(NOW).unwrap().unwrap().end.is_some());
+        add_minute(&store, "gitea", minute(NOW + 120_000, None)).unwrap();
+        assert_eq!(store.minutes("gitea", 0).unwrap().len(), 2);
     }
 }

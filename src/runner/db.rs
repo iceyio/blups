@@ -1,6 +1,8 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
 use super::Shared;
 use crate::docker::LogLine;
@@ -10,6 +12,7 @@ use crate::world::Input;
 use crate::{Ms, now};
 
 const DAY: Ms = 24 * 60 * 60_000;
+const RETRY_WRITABLE: Duration = Duration::from_secs(30);
 
 /// done in order
 pub(super) enum DbWork {
@@ -24,8 +27,24 @@ pub(super) enum DbWork {
 }
 
 pub(super) async fn run(shared: Arc<Shared>, mut queue: UnboundedReceiver<DbWork>) {
-    let mut failing = false;
-    while let Some(first) = queue.recv().await {
+    let mut failing = shared.store.is_read_only();
+    let mut retry = interval_at(Instant::now() + RETRY_WRITABLE, RETRY_WRITABLE);
+    retry.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        let first = tokio::select! {
+            first = queue.recv() => match first {
+                Some(first) => first,
+                None => return,
+            },
+            _ = retry.tick(), if shared.store.is_read_only() => {
+                let store = shared.store.clone();
+                if tokio::task::spawn_blocking(move || store.try_reopen_writable()).await.unwrap_or(false) {
+                    failing = false;
+                    eprintln!("blups: the data folder is writable again.");
+                }
+                continue;
+            }
+        };
         let mut batch = vec![first];
         while let Ok(more) = queue.try_recv() {
             batch.push(more);
@@ -168,5 +187,58 @@ mod tests {
         assert!(handle_batch(&shared, batch).is_err());
         let first = inbox.try_recv().unwrap();
         assert!(matches!(first, super::super::Message::Input(Input::Settings { project, .. }) if project == "gitea"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recovers_read_only_store_periodically() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let is_root = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|text| {
+                text.lines().find(|line| line.starts_with("Uid:"))?.split_whitespace().nth(1).map(|u| u == "0")
+            })
+            .unwrap_or(false);
+        if is_root {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        drop(Store::open(&data).unwrap());
+
+        let db_file = data.join("blups.db");
+        std::fs::set_permissions(&db_file, std::fs::Permissions::from_mode(0o400)).unwrap();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let (messages, _inbox) = mpsc::unbounded_channel();
+        let (db, queue) = mpsc::unbounded_channel();
+        let shared = Arc::new(Shared {
+            docker: Docker::new(Endpoint::Unix(dir.path().join("docker.sock"))),
+            store: Store::open(&data).unwrap(),
+            client: client().unwrap(),
+            config: Config {
+                docker: Endpoint::Unix("/nowhere".into()),
+                data: data.clone(),
+                proc: "/proc".into(),
+                listen: String::new(),
+            },
+            messages,
+            db,
+            listed: watch::Sender::default(),
+            watchers: watch::Sender::default(),
+            relist: Default::default(),
+            tails: Default::default(),
+        });
+        assert!(shared.store.is_read_only());
+        tokio::spawn(run(shared.clone(), queue));
+
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&db_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        tokio::time::sleep(RETRY_WRITABLE + Duration::from_secs(1)).await;
+        assert!(!shared.store.is_read_only());
+        shared.queue(DbWork::AddMinute { project: "gitea".into(), minute: minute(1, Some(10)) });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(shared.store.minutes("gitea", 0).unwrap().len(), 1);
     }
 }

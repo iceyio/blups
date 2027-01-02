@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::net::IpAddr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use argon2::password_hash::{PasswordHasher, PasswordVerifier};
@@ -14,11 +14,14 @@ const PASSWORD: &str = "password";
 const MIN_PASSWORD: usize = 10;
 const TRIES_PER_MINUTE: usize = 10;
 
+/// sessions that couldn't be saved (disk full): token hash, password hash, created time
+type Unsaved = Arc<Mutex<Vec<([u8; 32], String, Ms)>>>;
+
 pub struct Auth {
     store: Store,
     tries: Mutex<VecDeque<(Instant, IpAddr)>>,
-    /// sessions that couldn't be saved (disk full): token hash, password hash, created time
-    unsaved: Mutex<Vec<([u8; 32], String, Ms)>>,
+    /// lock order: always lock `unsaved` before calling `store.*`
+    unsaved: Unsaved,
     /// 7 mb per hash, so one at a time
     hashing: tokio::sync::Mutex<()>,
 }
@@ -42,7 +45,7 @@ impl From<crate::store::StoreError> for Refused {
 
 impl Auth {
     pub fn new(store: Store) -> Self {
-        Self { store, tries: Mutex::default(), unsaved: Mutex::default(), hashing: Default::default() }
+        Self { store, tries: Mutex::default(), unsaved: Arc::default(), hashing: Default::default() }
     }
 
     pub async fn is_set_up(&self) -> Result<bool> {
@@ -99,11 +102,22 @@ impl Auth {
             store.set_secret(PASSWORD, Some(&hash))
         })
         .await?;
-        let mut unsaved = self.unsaved.lock().unwrap();
-        unsaved.retain(|(known, _, _)| *known == token);
-        for (_, saved_hash, _) in unsaved.iter_mut() {
-            *saved_hash = new_hash.clone();
-        }
+        let unsaved = self.unsaved.clone();
+        self.db(move |store| {
+            let mut list = unsaved.lock().unwrap();
+            list.retain(|(known, _, _)| *known == token);
+            for (_, saved_hash, _) in list.iter_mut() {
+                *saved_hash = new_hash.clone();
+            }
+            if !store.is_read_only()
+                && let Some((_, _, created)) = list.first()
+                && store.add_session(&token, *created).is_ok()
+            {
+                list.clear();
+            }
+            Ok(())
+        })
+        .await?;
         Ok(())
     }
 
@@ -138,36 +152,49 @@ impl Auth {
         if self.db(move |store| store.has_session(&token, at)).await.unwrap_or(false) {
             return true;
         }
-        let hash = {
-            let mut unsaved = self.unsaved.lock().unwrap();
-            unsaved.retain(|(_, _, created)| at - *created < SESSION_LIFE);
-            unsaved.iter().find(|(known, _, _)| *known == token).map(|(_, hash, _)| hash.clone())
-        };
-        let Some(hash) = hash else { return false };
-        // a password change ends these too, even from another process
-        match self.db(|store| store.secret(PASSWORD)).await {
-            Ok(stored) => {
-                if stored.as_ref() == Some(&hash) {
-                    true
-                } else {
-                    self.unsaved.lock().unwrap().retain(|(_, saved_hash, _)| stored.as_ref() == Some(saved_hash));
-                    false
-                }
-            }
-            Err(_) => false,
+        if self.unsaved.lock().unwrap().is_empty() {
+            return false;
         }
+        let unsaved = self.unsaved.clone();
+        self.db(move |store| {
+            let mut list = unsaved.lock().unwrap();
+            list.retain(|(_, _, created)| at - *created < SESSION_LIFE);
+            let Some((_, hash, created)) = list
+                .iter()
+                .find(|(known, _, _)| *known == token)
+                .map(|(_, hash, created)| (token, hash.clone(), *created))
+            else {
+                return Ok(false);
+            };
+            // a password change ends these too, even from another process
+            let stored = store.secret(PASSWORD)?;
+            if stored.as_ref() != Some(&hash) {
+                list.retain(|(_, saved_hash, _)| stored.as_ref() == Some(saved_hash));
+                return Ok(false);
+            }
+            if !store.is_read_only() && store.add_session(&token, created).is_ok() {
+                list.retain(|(known, _, _)| *known != token);
+            }
+            Ok(true)
+        })
+        .await
+        .unwrap_or(false)
     }
 
     pub async fn log_out(&self, token: &str) -> Result<()> {
         let token = digest(token);
-        let removed = {
-            let mut unsaved = self.unsaved.lock().unwrap();
-            unsaved.iter().position(|(known, _, _)| *known == token).map(|place| unsaved.swap_remove(place))
-        };
-        if removed.is_some() {
-            return Ok(());
-        }
-        self.db(move |store| store.remove_session(&token)).await
+        let unsaved = self.unsaved.clone();
+        self.db(move |store| {
+            let removed = {
+                let mut list = unsaved.lock().unwrap();
+                list.iter().position(|(known, _, _)| *known == token).map(|place| list.swap_remove(place)).is_some()
+            };
+            match store.remove_session(&token) {
+                Err(_) if removed => Ok(()),
+                res => res,
+            }
+        })
+        .await
     }
 
     async fn db<T: Send + 'static>(&self, work: impl FnOnce(&Store) -> Result<T> + Send + 'static) -> Result<T> {
@@ -300,6 +327,45 @@ mod tests {
         auth.change_password("correct horse", "battery staple", &caller, HOME).await.unwrap();
         assert!(auth.knows(&caller).await);
         assert!(!auth.knows(&other).await);
+        assert!(auth.store.has_session(&digest(&caller), now()).unwrap());
+        assert!(auth.unsaved.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn unsaved_session_promotes_to_db_after_recovery() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let is_root = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|text| {
+                text.lines().find(|line| line.starts_with("Uid:"))?.split_whitespace().nth(1).map(|u| u == "0")
+            })
+            .unwrap_or(false);
+        if is_root {
+            return;
+        }
+        let (dir, auth) = auth();
+        auth.set_up("correct horse", HOME).await.unwrap();
+        drop(auth);
+
+        let db = dir.path().join("blups.db");
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o400)).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let store = Store::open(dir.path()).unwrap();
+        let auth = Auth::new(store.clone());
+        let token = auth.log_in("correct horse", HOME).await.unwrap();
         assert_eq!(auth.unsaved.lock().unwrap().len(), 1);
+        assert!(auth.knows(&token).await);
+
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        assert!(store.try_reopen_writable());
+        assert!(auth.knows(&token).await);
+        assert!(auth.unsaved.lock().unwrap().is_empty());
+        assert!(Auth::new(store.clone()).knows(&token).await);
+        auth.log_out(&token).await.unwrap();
+        assert!(!Auth::new(store).knows(&token).await);
     }
 }
